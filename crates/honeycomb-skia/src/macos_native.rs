@@ -11,7 +11,7 @@ use crate::color::SkColor;
 use crate::font::SkFont;
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CString};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 type CFTypeRef = *const c_void;
 type CFStringRef = *const c_void;
@@ -158,12 +158,29 @@ fn get_cached_ctfont(font: SkFont, pixel_scale: f32) -> usize {
     }
 }
 
-/// Measures exact CoreText advance width in logical CSS pixels.
+type MeasureCacheKey = (String, u16, bool, bool);
+type RasterCacheKey = (String, u16, bool, bool, u32, u16);
+type RasterBitmap = Arc<(u32, u32, f32, Vec<u8>)>;
+
+/// Measures exact CoreText advance width in logical CSS pixels (cached).
 pub fn measure_text_coretext(text: &str, font: SkFont) -> f32 {
     if text.is_empty() {
         return 0.0;
     }
-    unsafe {
+    static MEASURE_CACHE: OnceLock<Mutex<HashMap<MeasureCacheKey, f32>>> = OnceLock::new();
+    let cache = MEASURE_CACHE.get_or_init(|| Mutex::new(HashMap::with_capacity(512)));
+    let key = (
+        text.to_string(),
+        (font.size * 10.0).round() as u16,
+        font.bold,
+        font.monospace,
+    );
+    if let Ok(g) = cache.lock() {
+        if let Some(&w) = g.get(&key) {
+            return w;
+        }
+    }
+    let width = unsafe {
         let Ok(c_text) = CString::new(text) else {
             return text.len() as f32 * font.size * 0.55;
         };
@@ -191,29 +208,55 @@ pub fn measure_text_coretext(text: &str, font: SkFont) -> f32 {
         let mut ascent = 0.0;
         let mut descent = 0.0;
         let mut leading = 0.0;
-        let width = CTLineGetTypographicBounds(line, &mut ascent, &mut descent, &mut leading);
+        let w = CTLineGetTypographicBounds(line, &mut ascent, &mut descent, &mut leading);
         CFRelease(line);
         CFRelease(attr);
         CFRelease(dict);
         CFRelease(cf_str);
-        width as f32
+        w as f32
+    };
+    if let Ok(mut g) = cache.lock() {
+        if g.len() >= 2048 {
+            g.clear();
+        }
+        g.insert(key, width);
     }
+    width
 }
 
-/// Rasterizes a text run into a tight premultiplied RGBA8888 bitmap at native `scale` (e.g. 2.0 on Retina).
-/// Returns `(width_px, height_px, baseline_offset_px, rgba_pixels)`.
+/// Rasterizes a text run into a tight premultiplied RGBA8888 bitmap at native `scale` (e.g. 2.0 on Retina),
+/// backed by an in-memory cache so scrolling and repaints reuse cached Retina text bitmaps with zero CGContext allocations.
 pub fn rasterize_text_coretext(
     text: &str,
     font: SkFont,
     color: SkColor,
     scale: f32,
-) -> Option<(u32, u32, f32, Vec<u8>)> {
+) -> Option<RasterBitmap> {
     if text.is_empty() {
         return None;
     }
     let scale = scale.clamp(1.0, 4.0);
+    static RASTER_CACHE: OnceLock<Mutex<HashMap<RasterCacheKey, RasterBitmap>>> = OnceLock::new();
+    let cache = RASTER_CACHE.get_or_init(|| Mutex::new(HashMap::with_capacity(512)));
+    let col_key = ((color.r as u32) << 24)
+        | ((color.g as u32) << 16)
+        | ((color.b as u32) << 8)
+        | (color.a as u32);
+    let key = (
+        text.to_string(),
+        (font.size * 10.0).round() as u16,
+        font.bold,
+        font.monospace,
+        col_key,
+        (scale * 100.0).round() as u16,
+    );
+    if let Ok(g) = cache.lock() {
+        if let Some(bmp) = g.get(&key) {
+            return Some(bmp.clone());
+        }
+    }
     let c_text = CString::new(text).ok()?;
-    unsafe {
+    let bmp = unsafe {
         let cf_str = CFStringCreateWithCString(
             kCFAllocatorDefault,
             c_text.as_ptr(),
@@ -282,8 +325,15 @@ pub fn rasterize_text_coretext(
         CFRelease(attr);
         CFRelease(dict);
         CFRelease(cf_str);
-        Some((w, h, pad as f32, buf))
+        Arc::new((w, h, pad as f32, buf))
+    };
+    if let Ok(mut g) = cache.lock() {
+        if g.len() >= 512 {
+            g.clear();
+        }
+        g.insert(key, bmp.clone());
     }
+    Some(bmp)
 }
 
 /// Decodes PNG, JPEG, WebP, GIF, HEIC, TIFF, or BMP bytes into RGBA8888 using macOS `ImageIO.framework`.

@@ -287,14 +287,50 @@ impl<'a> SkCanvas<'a> {
         if vis.is_empty() {
             return;
         }
-        let x0 = vis.x.floor().max(0.0) as i32;
-        let y0 = vis.y.floor().max(0.0) as i32;
-        let x1 = vis.right().ceil().min(self.surface.width as f32) as i32;
-        let y1 = vis.bottom().ceil().min(self.surface.height as f32) as i32;
+        let x0 = vis.x.floor().max(0.0) as usize;
+        let y0 = vis.y.floor().max(0.0) as usize;
+        let x1 = (vis.right().ceil().min(self.surface.width as f32) as usize).min(self.surface.width as usize);
+        let y1 = (vis.bottom().ceil().min(self.surface.height as f32) as usize).min(self.surface.height as usize);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let sw = self.surface.width as usize;
+        if paint.shader.is_none() {
+            let c = paint.color;
+            if c.a == 0 && paint.blend_mode == BlendMode::SrcOver {
+                return;
+            }
+            if c.a == 255 || paint.blend_mode == BlendMode::Src {
+                let px = [c.r, c.g, c.b, if paint.blend_mode == BlendMode::Src { c.a } else { 255 }];
+                for y in y0..y1 {
+                    let row = &mut self.surface.pixels[(y * sw + x0) * 4..(y * sw + x1) * 4];
+                    for chunk in row.chunks_exact_mut(4) {
+                        chunk.copy_from_slice(&px);
+                    }
+                }
+                return;
+            }
+            // Fast integer SrcOver alpha blend
+            let sa = c.a as u16;
+            let inv = 255 - sa;
+            let sr = c.r as u16 * sa;
+            let sg = c.g as u16 * sa;
+            let sb = c.b as u16 * sa;
+            for y in y0..y1 {
+                let row = &mut self.surface.pixels[(y * sw + x0) * 4..(y * sw + x1) * 4];
+                for dst in row.chunks_exact_mut(4) {
+                    dst[0] = ((sr + dst[0] as u16 * inv + 127) / 255) as u8;
+                    dst[1] = ((sg + dst[1] as u16 * inv + 127) / 255) as u8;
+                    dst[2] = ((sb + dst[2] as u16 * inv + 127) / 255) as u8;
+                    dst[3] = (sa + (dst[3] as u16 * inv + 127) / 255).min(255) as u8;
+                }
+            }
+            return;
+        }
         for y in y0..y1 {
             for x in x0..x1 {
                 let c = paint.color_at(x as f32, y as f32);
-                self.blend_pixel(x, y, c, 1.0, paint.blend_mode);
+                self.blend_pixel(x as i32, y as i32, c, 1.0, paint.blend_mode);
             }
         }
     }
@@ -325,10 +361,89 @@ impl<'a> SkCanvas<'a> {
         let hx = r.width * 0.5 - rad;
         let hy = r.height * 0.5 - rad;
         let sw = paint.stroke_width.max(1.0);
+        let solid = paint.shader.is_none();
+        let surf_w = self.surface.width as usize;
+
+        // Interior x-bounds where pixels are completely inside the flat region (no corner SDF needed!)
+        let inner_x0 = ((cx - hx + 1.0).ceil() as i32).clamp(x0, x1);
+        let inner_x1 = ((cx + hx - 1.0).floor() as i32).clamp(inner_x0, x1);
+        let stroke_skip_y_min = r.y + rad.max(sw + 1.5);
+        let stroke_skip_y_max = r.bottom() - rad.max(sw + 1.5);
+        let stroke_skip_x0 = ((r.x + sw + 1.5).ceil() as i32).clamp(x0, x1);
+        let stroke_skip_x1 = ((r.right() - sw - 1.5).floor() as i32).clamp(stroke_skip_x0, x1);
 
         for y in y0..y1 {
             let py = y as f32 + 0.5;
             let qy = (py - cy).abs() - hy;
+
+            // Fast path 1: Stroke middle rows — skip empty interior completely!
+            if paint.style == PaintStyle::Stroke && py > stroke_skip_y_min && py < stroke_skip_y_max {
+                for x in (x0..stroke_skip_x0).chain(stroke_skip_x1..x1) {
+                    let px = x as f32 + 0.5;
+                    let qx = (px - cx).abs() - hx;
+                    let dist = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt()
+                        + qx.max(qy).min(0.0)
+                        - rad;
+                    let outer = (0.5 - dist).clamp(0.0, 1.0);
+                    let inner = (0.5 - (dist + sw)).clamp(0.0, 1.0);
+                    let cov = (outer - inner).clamp(0.0, 1.0);
+                    if cov > 0.001 {
+                        let c = paint.color_at(px, py);
+                        self.blend_pixel(x, y, c, cov, paint.blend_mode);
+                    }
+                }
+                continue;
+            }
+
+            // Fast path 2: Solid Fill interior span (skip per-pixel sqrt!)
+            if paint.style == PaintStyle::Fill && solid && qy <= rad - 1.0 && inner_x0 < inner_x1 {
+                // If completely inside vertical middle band, even left/right up to r.x+1..r.right()-1 is flat!
+                let (fx0, fx1) = if qy <= 0.0 {
+                    (
+                        ((r.x + 1.0).ceil() as i32).clamp(x0, x1),
+                        ((r.right() - 1.0).floor() as i32).clamp(x0, x1),
+                    )
+                } else {
+                    (inner_x0, inner_x1)
+                };
+                if fx0 < fx1 {
+                    let c = paint.color;
+                    let row = &mut self.surface.pixels
+                        [(y as usize * surf_w + fx0 as usize) * 4..(y as usize * surf_w + fx1 as usize) * 4];
+                    if c.a == 255 || paint.blend_mode == BlendMode::Src {
+                        let px = [c.r, c.g, c.b, if paint.blend_mode == BlendMode::Src { c.a } else { 255 }];
+                        for dst in row.chunks_exact_mut(4) {
+                            dst.copy_from_slice(&px);
+                        }
+                    } else if c.a > 0 {
+                        let sa = c.a as u16;
+                        let inv = 255 - sa;
+                        let sr = c.r as u16 * sa;
+                        let sg = c.g as u16 * sa;
+                        let sb = c.b as u16 * sa;
+                        for dst in row.chunks_exact_mut(4) {
+                            dst[0] = ((sr + dst[0] as u16 * inv + 127) / 255) as u8;
+                            dst[1] = ((sg + dst[1] as u16 * inv + 127) / 255) as u8;
+                            dst[2] = ((sb + dst[2] as u16 * inv + 127) / 255) as u8;
+                            dst[3] = (sa + (dst[3] as u16 * inv + 127) / 255).min(255) as u8;
+                        }
+                    }
+                    // Render only the two AA/corner edge segments [x0..fx0) and [fx1..x1)
+                    for x in (x0..fx0).chain(fx1..x1) {
+                        let px = x as f32 + 0.5;
+                        let qx = (px - cx).abs() - hx;
+                        let dist = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt()
+                            + qx.max(qy).min(0.0)
+                            - rad;
+                        let cov = (0.5 - dist).clamp(0.0, 1.0);
+                        if cov > 0.001 {
+                            self.blend_pixel(x, y, c, cov, paint.blend_mode);
+                        }
+                    }
+                    continue;
+                }
+            }
+
             for x in x0..x1 {
                 let px = x as f32 + 0.5;
                 let qx = (px - cx).abs() - hx;
@@ -475,10 +590,15 @@ impl<'a> SkCanvas<'a> {
         #[cfg(target_os = "macos")]
         {
             let scale = self.matrix.sx.abs().clamp(1.0, 4.0);
-            if let Some((bw, bh, pad, buf)) =
+            let origin = self.matrix.map_point(SkPoint::new(x, y));
+            let est_h = (font.size * scale * 1.6).max(16.0);
+            if origin.y + est_h < self.clip.y || origin.y - est_h > self.clip.bottom() {
+                return;
+            }
+            if let Some(bmp) =
                 crate::macos_native::rasterize_text_coretext(text, font, color, scale)
             {
-                let origin = self.matrix.map_point(SkPoint::new(x, y));
+                let (bw, bh, pad, ref buf) = *bmp;
                 let dst_x0 = (origin.x - pad).round() as i32;
                 let dst_y0 = (origin.y - pad * 0.5).round() as i32;
                 let surf_w = self.surface.width as i32;

@@ -35,3 +35,6 @@ strip = true
 
 [profile.release.package.solid-v8]
 opt-level = 3
+
+[profile.release.package.honeycomb-skia]
+opt-level = 3

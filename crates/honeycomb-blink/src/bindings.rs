@@ -36,6 +36,8 @@ pub struct EventRegistry {
     pub next_raf_id: u32,
     /// Registered `ResizeObserver` callbacks fired when the viewport resizes.
     pub resize_observers: Vec<JsValue>,
+    /// Optional cooperative UI-pump hook forwarded into `solid_v8::Isolate`.
+    pub interrupt_hook: Option<Rc<dyn Fn() -> bool>>,
 }
 
 fn resolve_relative_url(base: &str, rel: &str) -> String {
@@ -1238,7 +1240,61 @@ pub fn wrap_element(
             .unwrap_or(false);
         Ok(JsValue::Bool(has))
     })?;
+    let dc4 = doc.clone();
+    iso.define_native_method(cl, "toggle", move |iso, _, args| {
+        let target = args.first().map(|v| iso.to_string(v)).unwrap_or_default();
+        let force = args.get(1).and_then(|v| {
+            if matches!(v, JsValue::Undefined) { None } else { Some(v.to_bool()) }
+        });
+        let mut present = false;
+        let mut d = dc4.borrow_mut();
+        if let Some(n) = d.nodes.get_mut(nid) {
+            let mut classes: Vec<String> = n
+                .attr("class")
+                .unwrap_or("")
+                .split_whitespace()
+                .map(String::from)
+                .collect();
+            let has = classes.iter().any(|c| c == &target);
+            let want = force.unwrap_or(!has);
+            if want && !has && !target.is_empty() {
+                classes.push(target);
+            } else if !want && has {
+                classes.retain(|c| c != &target);
+            }
+            present = want;
+            n.set_attr("class", classes.join(" "));
+        }
+        d.dirty = true;
+        Ok(JsValue::Bool(present))
+    })?;
     iso.heap.set_property(oid, "classList", JsValue::Object(cl));
+
+    // dataset (reflects data-* attributes with camelCase keys per HTML5 DOMStringMap)
+    let ds = iso.alloc_object()?;
+    {
+        let d = doc.borrow();
+        if let Some(crate::dom::NodeKind::Element { attrs, .. }) = d.nodes.get(nid).map(|n| &n.kind) {
+            for (k, v) in attrs {
+                if let Some(rest) = k.strip_prefix("data-") {
+                    let mut camel = String::with_capacity(rest.len());
+                    let mut upper_next = false;
+                    for ch in rest.chars() {
+                        if ch == '-' {
+                            upper_next = true;
+                        } else if upper_next {
+                            camel.push(ch.to_ascii_uppercase());
+                            upper_next = false;
+                        } else {
+                            camel.push(ch);
+                        }
+                    }
+                    iso.heap.set_property(ds, &camel, JsValue::Str(v.clone()));
+                }
+            }
+        }
+    }
+    iso.heap.set_property(oid, "dataset", JsValue::Object(ds));
 
     let dq1 = doc.clone();
     let eq1 = events.clone();

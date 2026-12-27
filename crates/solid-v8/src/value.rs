@@ -20,6 +20,7 @@ pub enum V8Error {
     FuelExhausted(u64),
     HeapLimitExceeded(usize),
     StackOverflow(usize),
+    Interrupted,
     Thrown(String),
 }
 
@@ -33,6 +34,7 @@ impl fmt::Display for V8Error {
             Self::FuelExhausted(n) => write!(f, "FuelExhausted: exceeded {n} instructions"),
             Self::HeapLimitExceeded(n) => write!(f, "RangeError: heap object limit ({n}) exceeded"),
             Self::StackOverflow(d) => write!(f, "RangeError: Maximum call stack size exceeded ({d})"),
+            Self::Interrupted => write!(f, "Interrupted: execution aborted by host"),
             Self::Thrown(m) => write!(f, "Uncaught {m}"),
         }
     }
@@ -55,15 +57,14 @@ pub enum JsValue {
 }
 
 impl JsValue {
-    #[inline]
+    #[inline(always)]
     pub fn from_f64(n: f64) -> Self {
-        if n.is_finite() && n.fract() == 0.0 && n >= (i32::MIN as f64) && n <= (i32::MAX as f64) {
-            if n == 0.0 && n.is_sign_negative() {
-                return Self::Number(n);
-            }
-            return Self::Smi(n as i32);
+        let i = n as i32;
+        if (i as f64) == n && (i != 0 || !n.is_sign_negative()) {
+            Self::Smi(i)
+        } else {
+            Self::Number(n)
         }
-        Self::Number(n)
     }
 
     #[inline]

@@ -16,17 +16,19 @@ pub fn paint_layout(
     canvases: &HashMap<NodeId, SkImage>,
     root: &LayoutBox,
     scroll_y: f32,
+    viewport_h: f32,
 ) -> SkPicture {
     let mut pic = SkPicture::new();
     pic.push(DrawCmd::Save);
     if scroll_y != 0.0 {
         pic.push(DrawCmd::Translate(0.0, -scroll_y));
     }
-    paint_box(doc, styles, images, canvases, root, 1.0, &mut pic);
+    paint_box(doc, styles, images, canvases, root, 1.0, scroll_y, viewport_h, &mut pic);
     pic.push(DrawCmd::Restore);
     pic
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_box(
     doc: &Document,
     styles: &[ComputedStyle],
@@ -34,6 +36,8 @@ fn paint_box(
     canvases: &HashMap<NodeId, SkImage>,
     lb: &LayoutBox,
     parent_opacity: f32,
+    scroll_y: f32,
+    viewport_h: f32,
     pic: &mut SkPicture,
 ) {
     let st = &styles[lb.node_id];
@@ -43,7 +47,10 @@ fn paint_box(
     }
     let r = lb.rect;
     let rr = SkRRect::from_rect_xy(r, st.border_radius, st.border_radius);
+    let shadow_pad = st.box_shadow.as_ref().map(|s| s.blur.min(24.0) + s.dy.abs() + 8.0).unwrap_or(8.0);
+    let visible_y = r.bottom() + shadow_pad >= scroll_y && r.y - shadow_pad <= scroll_y + viewport_h;
 
+    if visible_y {
     // 1. Box shadow
     if let Some(ref sh) = st.box_shadow {
         pic.push(DrawCmd::BoxShadow {
@@ -181,13 +188,14 @@ fn paint_box(
                 font,
                 color,
             });
-            if st.underline {
-                let uy = line.y + st.font_size * 1.08;
-                pic.push(DrawCmd::Line(
-                    SkPoint::new(line.x, uy),
-                    SkPoint::new(line.x + line.width, uy),
-                    SkPaint::stroke(color, 1.0),
-                ));
+                if st.underline {
+                    let uy = line.y + st.font_size * 1.08;
+                    pic.push(DrawCmd::Line(
+                        SkPoint::new(line.x, uy),
+                        SkPoint::new(line.x + line.width, uy),
+                        SkPaint::stroke(color, 1.0),
+                    ));
+                }
             }
         }
     }
@@ -200,7 +208,7 @@ fn paint_box(
             pic.push(DrawCmd::ClipRect(lb.content_rect));
         }
         for child in &lb.children {
-            paint_box(doc, styles, images, canvases, child, eff_opacity, pic);
+            paint_box(doc, styles, images, canvases, child, eff_opacity, scroll_y, viewport_h, pic);
         }
         if st.overflow_hidden {
             pic.push(DrawCmd::Restore);

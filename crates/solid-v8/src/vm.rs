@@ -66,6 +66,44 @@ impl RegStore {
     }
 
     #[inline(always)]
+    fn get_f64(&self, r: u16) -> f64 {
+        match self {
+            Self::Flat(v) => v[r as usize].to_f64(),
+            Self::Boxed(v) => v[r as usize].borrow().to_f64(),
+        }
+    }
+
+    #[inline(always)]
+    fn get_i32(&self, r: u16) -> i32 {
+        match self {
+            Self::Flat(v) => v[r as usize].to_i32(),
+            Self::Boxed(v) => v[r as usize].borrow().to_i32(),
+        }
+    }
+
+    #[inline(always)]
+    fn get_u32(&self, r: u16) -> u32 {
+        match self {
+            Self::Flat(v) => v[r as usize].to_u32(),
+            Self::Boxed(v) => v[r as usize].borrow().to_u32(),
+        }
+    }
+
+    #[inline(always)]
+    fn get_oid(&self, r: u16) -> Option<ObjId> {
+        match self {
+            Self::Flat(v) => match v[r as usize] {
+                JsValue::Object(oid) => Some(oid),
+                _ => None,
+            },
+            Self::Boxed(v) => match *v[r as usize].borrow() {
+                JsValue::Object(oid) => Some(oid),
+                _ => None,
+            },
+        }
+    }
+
+    #[inline(always)]
     fn set(&mut self, r: u16, val: JsValue) {
         match self {
             Self::Flat(v) => v[r as usize] = val,
@@ -132,6 +170,7 @@ pub struct Isolate {
     rng_state: u64,
     reg_pool: Vec<Vec<JsValue>>,
     debug_js: u8,
+    interrupt_hook: Option<Rc<dyn Fn() -> bool>>,
 }
 
 impl Isolate {
@@ -161,6 +200,7 @@ impl Isolate {
             rng_state: 0x9E37_79B9_7F4A_7C15,
             reg_pool: Vec::with_capacity(64),
             debug_js,
+            interrupt_hook: None,
         };
         register_builtins(&mut iso)?;
         Ok(iso)
@@ -187,6 +227,13 @@ impl Isolate {
     ) {
         self.host_getter = Some(getter);
         self.host_setter = Some(setter);
+    }
+
+    /// Installs a periodic host callback invoked every ~131K VM instructions.
+    /// Returning `false` cleanly interrupts JS execution (`V8Error::Interrupted`),
+    /// allowing desktop event loops to stay responsive during heavy scripts.
+    pub fn set_interrupt_hook(&mut self, hook: Option<Rc<dyn Fn() -> bool>>) {
+        self.interrupt_hook = hook;
     }
 
     pub fn alloc_object(&mut self) -> Result<ObjId, V8Error> {
@@ -1057,6 +1104,14 @@ impl Isolate {
             }
             self.fuel_remaining -= 1;
             self.instructions_executed += 1;
+            if (self.instructions_executed & 0x1_FFFF) == 0 {
+                if let Some(ref hook) = self.interrupt_hook {
+                    let h = hook.clone();
+                    if !h() {
+                        break Err(V8Error::Interrupted);
+                    }
+                }
+            }
             if self.debug_js >= 2 && (self.instructions_executed & 0x0FFF_FFFF) == 0 {
                 eprintln!(
                     "[vm {}M ops] in {} pc={} live_objs={}",
@@ -1105,7 +1160,7 @@ impl Isolate {
                         *frame.upvalues[u as usize].borrow_mut() = acc.clone();
                     }
 
-                    // Binary operations: acc = reg OP acc
+                    // Binary operations: acc = reg OP acc (compact zero-clone Flat helpers)
                     Op::Add(r) => {
                         let lhs = frame.regs.get(r);
                         if matches!(lhs, JsValue::Str(_)) || matches!(acc, JsValue::Str(_)) {
@@ -1113,58 +1168,46 @@ impl Isolate {
                             let rs = self.to_string(&acc);
                             acc = JsValue::Str(format!("{ls}{rs}"));
                         } else if let (JsValue::Smi(a), JsValue::Smi(b)) = (&lhs, &acc) {
-                            if let Some(sum) = a.checked_add(*b) {
-                                acc = JsValue::Smi(sum);
-                            } else {
-                                acc = JsValue::from_f64((*a as f64) + (*b as f64));
-                            }
+                            acc = match a.checked_add(*b) {
+                                Some(sum) => JsValue::Smi(sum),
+                                None => JsValue::from_f64((*a as f64) + (*b as f64)),
+                            };
                         } else {
                             acc = JsValue::from_f64(lhs.to_f64() + acc.to_f64());
                         }
                     }
                     Op::Sub(r) => {
-                        let lhs = frame.regs.get(r);
-                        acc = JsValue::from_f64(lhs.to_f64() - acc.to_f64());
+                        acc = JsValue::from_f64(frame.regs.get_f64(r) - acc.to_f64());
                     }
                     Op::Mul(r) => {
-                        let lhs = frame.regs.get(r);
-                        acc = JsValue::from_f64(lhs.to_f64() * acc.to_f64());
+                        acc = JsValue::from_f64(frame.regs.get_f64(r) * acc.to_f64());
                     }
                     Op::Div(r) => {
-                        let lhs = frame.regs.get(r);
-                        acc = JsValue::from_f64(lhs.to_f64() / acc.to_f64());
+                        acc = JsValue::from_f64(frame.regs.get_f64(r) / acc.to_f64());
                     }
                     Op::Mod(r) => {
-                        let lhs = frame.regs.get(r);
-                        acc = JsValue::from_f64(lhs.to_f64() % acc.to_f64());
+                        acc = JsValue::from_f64(frame.regs.get_f64(r) % acc.to_f64());
                     }
                     Op::Pow(r) => {
-                        let lhs = frame.regs.get(r);
-                        acc = JsValue::from_f64(lhs.to_f64().powf(acc.to_f64()));
+                        acc = JsValue::from_f64(frame.regs.get_f64(r).powf(acc.to_f64()));
                     }
                     Op::BitAnd(r) => {
-                        let lhs = frame.regs.get(r);
-                        acc = JsValue::Smi(lhs.to_i32() & acc.to_i32());
+                        acc = JsValue::Smi(frame.regs.get_i32(r) & acc.to_i32());
                     }
                     Op::BitOr(r) => {
-                        let lhs = frame.regs.get(r);
-                        acc = JsValue::Smi(lhs.to_i32() | acc.to_i32());
+                        acc = JsValue::Smi(frame.regs.get_i32(r) | acc.to_i32());
                     }
                     Op::BitXor(r) => {
-                        let lhs = frame.regs.get(r);
-                        acc = JsValue::Smi(lhs.to_i32() ^ acc.to_i32());
+                        acc = JsValue::Smi(frame.regs.get_i32(r) ^ acc.to_i32());
                     }
                     Op::Shl(r) => {
-                        let lhs = frame.regs.get(r);
-                        acc = JsValue::Smi(lhs.to_i32().wrapping_shl(acc.to_u32() & 0x1f));
+                        acc = JsValue::Smi(frame.regs.get_i32(r).wrapping_shl(acc.to_u32() & 0x1f));
                     }
                     Op::Shr(r) => {
-                        let lhs = frame.regs.get(r);
-                        acc = JsValue::Smi(lhs.to_i32().wrapping_shr(acc.to_u32() & 0x1f));
+                        acc = JsValue::Smi(frame.regs.get_i32(r).wrapping_shr(acc.to_u32() & 0x1f));
                     }
                     Op::Ushr(r) => {
-                        let lhs = frame.regs.get(r);
-                        acc = JsValue::from_f64((lhs.to_u32().wrapping_shr(acc.to_u32() & 0x1f)) as f64);
+                        acc = JsValue::from_f64((frame.regs.get_u32(r).wrapping_shr(acc.to_u32() & 0x1f)) as f64);
                     }
                     Op::Eq(r) => {
                         let lhs = frame.regs.get(r);
@@ -1183,31 +1226,47 @@ impl Isolate {
                         acc = JsValue::Bool(!lhs.strict_eq(&acc));
                     }
                     Op::Lt(r) => {
-                        let lhs = frame.regs.get(r);
-                        acc = JsValue::Bool(match (&lhs, &acc) {
-                            (JsValue::Str(a), JsValue::Str(b)) => a < b,
-                            _ => lhs.to_f64() < acc.to_f64(),
+                        acc = JsValue::Bool(if matches!(acc, JsValue::Str(_)) {
+                            let lhs = frame.regs.get(r);
+                            match (&lhs, &acc) {
+                                (JsValue::Str(a), JsValue::Str(b)) => a < b,
+                                _ => lhs.to_f64() < acc.to_f64(),
+                            }
+                        } else {
+                            frame.regs.get_f64(r) < acc.to_f64()
                         });
                     }
                     Op::Le(r) => {
-                        let lhs = frame.regs.get(r);
-                        acc = JsValue::Bool(match (&lhs, &acc) {
-                            (JsValue::Str(a), JsValue::Str(b)) => a <= b,
-                            _ => lhs.to_f64() <= acc.to_f64(),
+                        acc = JsValue::Bool(if matches!(acc, JsValue::Str(_)) {
+                            let lhs = frame.regs.get(r);
+                            match (&lhs, &acc) {
+                                (JsValue::Str(a), JsValue::Str(b)) => a <= b,
+                                _ => lhs.to_f64() <= acc.to_f64(),
+                            }
+                        } else {
+                            frame.regs.get_f64(r) <= acc.to_f64()
                         });
                     }
                     Op::Gt(r) => {
-                        let lhs = frame.regs.get(r);
-                        acc = JsValue::Bool(match (&lhs, &acc) {
-                            (JsValue::Str(a), JsValue::Str(b)) => a > b,
-                            _ => lhs.to_f64() > acc.to_f64(),
+                        acc = JsValue::Bool(if matches!(acc, JsValue::Str(_)) {
+                            let lhs = frame.regs.get(r);
+                            match (&lhs, &acc) {
+                                (JsValue::Str(a), JsValue::Str(b)) => a > b,
+                                _ => lhs.to_f64() > acc.to_f64(),
+                            }
+                        } else {
+                            frame.regs.get_f64(r) > acc.to_f64()
                         });
                     }
                     Op::Ge(r) => {
-                        let lhs = frame.regs.get(r);
-                        acc = JsValue::Bool(match (&lhs, &acc) {
-                            (JsValue::Str(a), JsValue::Str(b)) => a >= b,
-                            _ => lhs.to_f64() >= acc.to_f64(),
+                        acc = JsValue::Bool(if matches!(acc, JsValue::Str(_)) {
+                            let lhs = frame.regs.get(r);
+                            match (&lhs, &acc) {
+                                (JsValue::Str(a), JsValue::Str(b)) => a >= b,
+                                _ => lhs.to_f64() >= acc.to_f64(),
+                            }
+                        } else {
+                            frame.regs.get_f64(r) >= acc.to_f64()
                         });
                     }
                     Op::In(r) => {
@@ -1362,9 +1421,8 @@ impl Isolate {
                         }
                     }
                     Op::GetNamedProp { obj, name, ic_slot } => {
-                        let obj_val = frame.regs.get(obj);
-                        // Persistent V8 Monomorphic Inline Cache fast path (own + prototype holder!)
-                        if let JsValue::Object(oid) = obj_val {
+                        // Persistent V8 Monomorphic Inline Cache fast path (zero-clone Flat reg!)
+                        if let Some(oid) = frame.regs.get_oid(obj) {
                             if let Some(o) = self.heap.get(oid) {
                                 if o.accessors.is_none() && !matches!(o.kind, ObjectKind::Proxy { .. }) {
                                     if let Some(cell) = frame.chunk.feedback.get(ic_slot as usize) {
@@ -1412,12 +1470,19 @@ impl Isolate {
                                                 return Ok(None);
                                             }
                                         }
-                                        acc = self.get_property_value(obj_val, prop_name);
+                                        acc = self.get_property_value(JsValue::Object(oid), prop_name);
                                         return Ok(None);
                                     }
                                 }
                             }
+                            let prop_name: &str = match &frame.chunk.constants[name as usize] {
+                                ConstVal::Str(s) => s.as_str(),
+                                _ => "",
+                            };
+                            acc = self.get_property_value(JsValue::Object(oid), prop_name);
+                            return Ok(None);
                         }
+                        let obj_val = frame.regs.get(obj);
                         let prop_name: &str = match &frame.chunk.constants[name as usize] {
                             ConstVal::Str(s) => s.as_str(),
                             _ => "",
@@ -1425,8 +1490,7 @@ impl Isolate {
                         acc = self.get_property_value(obj_val, prop_name);
                     }
                     Op::SetNamedProp { obj, name, ic_slot } => {
-                        let obj_val = frame.regs.get(obj);
-                        if let JsValue::Object(oid) = obj_val {
+                        if let Some(oid) = frame.regs.get_oid(obj) {
                             // Persistent Monomorphic IC fast write path (O(1) direct slot overwrite!)
                             if let Some(cell) = frame.chunk.feedback.get(ic_slot as usize) {
                                 if let IcEntry::Own { map, slot } = cell.get() {
@@ -1464,7 +1528,7 @@ impl Isolate {
                                     }
                                 }
                             } else {
-                                self.set_property_value(obj_val, prop_name, acc.clone());
+                                self.set_property_value(JsValue::Object(oid), prop_name, acc.clone());
                             }
                         }
                     }
@@ -1487,18 +1551,21 @@ impl Isolate {
                         }
                     }
                     Op::GetKeyedProp { obj, key } => {
-                        let obj_val = frame.regs.get(obj);
-                        let key_val = frame.regs.get(key);
-                        // Fast numeric index path for Array and TypedArray (zero String alloc!)
-                        let fast_idx = match key_val {
-                            JsValue::Smi(i) if i >= 0 => Some(i as usize),
-                            JsValue::Number(n) if n >= 0.0 && n.fract() == 0.0 && n < 1e9 => {
-                                Some(n as usize)
-                            }
-                            _ => None,
+                        // Fast numeric index path for Array and TypedArray (zero clone, zero String alloc!)
+                        let fast_idx = match &frame.regs {
+                            RegStore::Flat(v) => match v[key as usize] {
+                                JsValue::Smi(i) if i >= 0 => Some(i as usize),
+                                JsValue::Number(n) if n >= 0.0 && n.fract() == 0.0 && n < 1e9 => Some(n as usize),
+                                _ => None,
+                            },
+                            RegStore::Boxed(v) => match *v[key as usize].borrow() {
+                                JsValue::Smi(i) if i >= 0 => Some(i as usize),
+                                JsValue::Number(n) if n >= 0.0 && n.fract() == 0.0 && n < 1e9 => Some(n as usize),
+                                _ => None,
+                            },
                         };
-                        if let (JsValue::Object(oid), Some(idx)) = (&obj_val, fast_idx) {
-                            match self.heap.get(*oid).map(|o| &o.kind) {
+                        if let (Some(oid), Some(idx)) = (frame.regs.get_oid(obj), fast_idx) {
+                            match self.heap.get(oid).map(|o| &o.kind) {
                                 Some(ObjectKind::Array(elems)) => {
                                     acc = elems.get(idx).cloned().unwrap_or(JsValue::Undefined);
                                     return Ok(None);
@@ -1527,6 +1594,8 @@ impl Isolate {
                                 _ => {}
                             }
                         }
+                        let obj_val = frame.regs.get(obj);
+                        let key_val = frame.regs.get(key);
                         let k = self.to_string(&key_val);
                         acc = self.get_property_value(obj_val, &k);
                     }
@@ -1691,6 +1760,65 @@ impl Isolate {
                         arg_count,
                         method_name,
                     } => {
+                        // Ultra-fast direct JS method call path (skips Dispatch enum, Vec allocs, & stack_args copy!)
+                        if let Some(cid) = frame.regs.get_oid(callee) {
+                            let fast_chunk = match self.heap.get(cid).map(|o| &o.kind) {
+                                Some(ObjectKind::Function(cl))
+                                    if !cl.chunk.is_async
+                                        && cl.bound_this.is_none()
+                                        && cl.upvalues.is_empty()
+                                        && !cl.chunk.has_closures
+                                        && !cl.chunk.has_rest_param
+                                        && cl.chunk.self_reg.is_none()
+                                        && cl.chunk.arguments_reg.is_none() =>
+                                {
+                                    Some(cl.chunk.clone())
+                                }
+                                _ => None,
+                            };
+                            if let Some(chunk) = fast_chunk {
+                                let reg_count = chunk.register_count as usize;
+                                let mut v = self.reg_pool.pop().unwrap_or_default();
+                                v.clear();
+                                v.resize(reg_count, JsValue::Undefined);
+                                let n = (chunk.param_count as usize).min(arg_count as usize);
+                                match &frame.regs {
+                                    RegStore::Flat(parent_v) => {
+                                        let base = first_arg as usize;
+                                        for i in 0..n {
+                                            v[i] = parent_v[base + i].clone();
+                                        }
+                                    }
+                                    RegStore::Boxed(parent_v) => {
+                                        let base = first_arg as usize;
+                                        for i in 0..n {
+                                            v[i] = parent_v[base + i].borrow().clone();
+                                        }
+                                    }
+                                }
+                                let recv_val = frame.regs.get(receiver);
+                                let mut sub_frame = CallFrame {
+                                    chunk,
+                                    regs: RegStore::Flat(v),
+                                    this_val: recv_val,
+                                    upvalues: Vec::new(),
+                                    try_stack: Vec::new(),
+                                    pc: 0,
+                                };
+                                let outcome = self.exec_frame_inner(
+                                    &mut sub_frame,
+                                    JsValue::Undefined,
+                                    None,
+                                    false,
+                                );
+                                self.recycle_frame(sub_frame);
+                                acc = match outcome? {
+                                    FrameOutcome::Returned(val) => val,
+                                    FrameOutcome::Suspended(_) => JsValue::Undefined,
+                                };
+                                return Ok(None);
+                            }
+                        }
                         let callee_val = frame.regs.get(callee);
                         let recv_val = frame.regs.get(receiver);
                         let mut stack_args: [JsValue; 8] = [

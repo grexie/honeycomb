@@ -172,6 +172,7 @@ pub struct ComputedStyle {
     pub font_size: f32,
     pub font_bold: bool,
     pub font_monospace: bool,
+    pub white_space_pre: bool,
     pub line_height: f32,
     pub text_align: TextAlign,
     pub text_transform: TextTransform,
@@ -185,6 +186,7 @@ pub struct ComputedStyle {
     pub row_gap: f32,
     pub col_gap: f32,
     pub grid_cols: Vec<GridTrack>,
+    pub grid_col_span: usize,
     pub top: Length,
     pub left: Length,
     pub right: Length,
@@ -228,6 +230,7 @@ impl Default for ComputedStyle {
             font_size: 16.0,
             font_bold: false,
             font_monospace: false,
+            white_space_pre: false,
             line_height: 23.0,
             text_align: TextAlign::Left,
             text_transform: TextTransform::None,
@@ -241,6 +244,7 @@ impl Default for ComputedStyle {
             row_gap: 0.0,
             col_gap: 0.0,
             grid_cols: Vec::new(),
+            grid_col_span: 1,
             top: Length::Auto,
             left: Length::Auto,
             right: Length::Auto,
@@ -273,7 +277,7 @@ li { margin: 4px 0; }
 a { color: #0066cc; text-decoration: underline; cursor: pointer; }
 strong, b { font-weight: bold; }
 code, pre { font-family: monospace; }
-pre { background-color: #f4f4f6; padding: 12px; border-radius: 6px; margin: 10px 0; }
+pre { margin: 10px 0; white-space: pre; }
 hr { border-top: 1px solid #d2d2d7; margin: 14px 0; height: 1px; }
 img { display: inline-block; }
 button { display: inline-block; padding: 8px 16px; background-color: #0071e3; color: #ffffff; border-radius: 8px; cursor: pointer; font-size: 14px; }
@@ -568,6 +572,7 @@ fn compute_node_style(
         st.font_size = p.font_size;
         st.font_bold = p.font_bold;
         st.font_monospace = p.font_monospace;
+        st.white_space_pre = p.white_space_pre;
         st.line_height = p.line_height;
         st.text_align = p.text_align;
         st.text_transform = p.text_transform;
@@ -905,6 +910,9 @@ fn apply_declaration(
                 _ => TextTransform::None,
             };
         }
+        "white-space" => {
+            st.white_space_pre = matches!(v, "pre" | "pre-wrap" | "break-spaces");
+        }
         "text-decoration" | "text-decoration-line" => {
             if v == "inherit" {
                 st.underline = parent.map(|p| p.underline).unwrap_or(false);
@@ -959,6 +967,13 @@ fn apply_declaration(
         "row-gap" => st.row_gap = parse_px(v, st.font_size, vw, vh),
         "column-gap" => st.col_gap = parse_px(v, st.font_size, vw, vh),
         "grid-template-columns" => st.grid_cols = parse_grid_cols(v),
+        "grid-column" => {
+            if let Some(rest) = v.trim().strip_prefix("span") {
+                if let Ok(n) = rest.trim().parse::<usize>() {
+                    st.grid_col_span = n.clamp(1, 24);
+                }
+            }
+        }
         "overflow" | "overflow-x" | "overflow-y" => {
             st.overflow_hidden = v == "hidden" || v == "clip";
         }

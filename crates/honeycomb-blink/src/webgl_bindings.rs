@@ -29,6 +29,8 @@ pub struct CanvasRegistry {
     pub canvases: HashMap<NodeId, CanvasBacking>,
     pub gl_objs: HashMap<NodeId, ObjId>,
     pub shader_is_frag: HashMap<u32, bool>,
+    /// Cached WebGL readback `(width, height, draws, clears, image)` to skip redundant `glReadPixels` during scroll/hover repaints.
+    cached_webgl: HashMap<NodeId, (u32, u32, u32, u32, SkImage)>,
 }
 
 impl CanvasRegistry {
@@ -37,6 +39,13 @@ impl CanvasRegistry {
         for (&nid, backing) in &mut self.canvases {
             match backing {
                 CanvasBacking::WebGl(gl) => {
+                    let sig = (gl.width, gl.height, gl.dbg_draws, gl.dbg_clears);
+                    if let Some((cw, ch, cd, cc, ref cached)) = self.cached_webgl.get(&nid) {
+                        if (*cw, *ch, *cd, *cc) == sig {
+                            out.insert(nid, cached.clone());
+                            continue;
+                        }
+                    }
                     let img = gl.read_image();
                     if std::env::var("HONEYCOMB_DEBUG_JS").is_ok() {
                         let non_zero = img
@@ -63,6 +72,7 @@ impl CanvasRegistry {
                             }
                         }
                     }
+                    self.cached_webgl.insert(nid, (sig.0, sig.1, sig.2, sig.3, img.clone()));
                     out.insert(nid, img);
                 }
                 CanvasBacking::Canvas2d { surface, .. } => {

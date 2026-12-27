@@ -9,6 +9,9 @@ use solid_ui::{
     create_surface_backend, CursorIcon, InputEvent, InputKind, MouseButton, NativeChromeEvent,
     NativeChromeState, SurfaceBackend,
 };
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -40,6 +43,9 @@ pub struct Tab {
     pub history_idx: usize,
     pub origin: Origin,
     pub csp: ContentSecurityPolicy,
+    pub pending_script_base: Option<String>,
+    pub executed_scripts: Vec<String>,
+    pub script_waves_remaining: u8,
 }
 
 impl Tab {
@@ -67,6 +73,9 @@ impl Tab {
             history_idx: 0,
             origin: Origin::opaque(),
             csp: ContentSecurityPolicy::default(),
+            pending_script_base: None,
+            executed_scripts: Vec::new(),
+            script_waves_remaining: 0,
         })
     }
 
@@ -83,6 +92,7 @@ impl Tab {
 pub struct Browser {
     pub surface_backend: Arc<dyn SurfaceBackend>,
     pub window_id: u64,
+    pub headless: bool,
     pub logical_w: u32,
     pub logical_h: u32,
     pub scale_factor: f32,
@@ -95,6 +105,10 @@ pub struct Browser {
     pub address_focused: bool,
     pub transport: Arc<dyn NetworkTransport>,
     pub running: bool,
+    pub needs_redraw: bool,
+    pending_chrome_events: Rc<RefCell<VecDeque<NativeChromeEvent>>>,
+    pending_input_events: Rc<RefCell<VecDeque<InputEvent>>>,
+    abort_requested: Rc<Cell<bool>>,
 }
 
 impl Browser {
@@ -119,10 +133,38 @@ impl Browser {
         } else {
             logical_h
         };
-        let tab = Tab::new(logical_w, content_h, config.transport.clone())?;
+        let mut tab = Tab::new(logical_w, content_h, config.transport.clone())?;
+        let pending_chrome_events = Rc::new(RefCell::new(VecDeque::new()));
+        let pending_input_events = Rc::new(RefCell::new(VecDeque::new()));
+        let abort_requested = Rc::new(Cell::new(false));
+        if !config.headless {
+            let b_ref = backend.clone();
+            let p_chrome = pending_chrome_events.clone();
+            let p_input = pending_input_events.clone();
+            let abort_flag = abort_requested.clone();
+            let wid = window_id;
+            tab.page.set_interrupt_hook(Some(Rc::new(move || {
+                if !b_ref.pump_events() {
+                    abort_flag.set(true);
+                    return false;
+                }
+                while let Ok(Some(cev)) = b_ref.poll_chrome_event(wid) {
+                    p_chrome.borrow_mut().push_back(cev);
+                    abort_flag.set(true);
+                }
+                while let Ok(Some(iev)) = b_ref.poll_input(wid) {
+                    if matches!(iev.kind, InputKind::Close) {
+                        abort_flag.set(true);
+                    }
+                    p_input.borrow_mut().push_back(iev);
+                }
+                !abort_flag.get()
+            })));
+        }
         let mut browser = Self {
             surface_backend: backend,
             window_id,
+            headless: config.headless,
             logical_w,
             logical_h,
             scale_factor,
@@ -135,6 +177,10 @@ impl Browser {
             address_focused: false,
             transport: config.transport,
             running: true,
+            needs_redraw: true,
+            pending_chrome_events,
+            pending_input_events,
+            abort_requested,
         };
         if !config.initial_url.is_empty() {
             let _ = browser.goto(&config.initial_url);
@@ -188,6 +234,9 @@ impl Browser {
         // 2. Fetch external <img src="..."> & CSS mask URLs (SVG, PNG, JPEG, WebP, GIF)
         let img_srcs = self.active().page.image_srcs();
         for src in img_srcs.into_iter().take(32) {
+            if !self.headless && !self.pump_during_load() {
+                return;
+            }
             let resolved = resolve_url(base_url, &src);
             let req = HttpRequest {
                 method: "GET".into(),
@@ -205,48 +254,24 @@ impl Browser {
             }
         }
 
-        // 3. Fetch and execute external <script src="..."> in document order (including dynamic chunks)
-        let debug_js = std::env::var("HONEYCOMB_DEBUG_JS").is_ok();
-        let mut executed_scripts: Vec<String> = Vec::new();
-        for _wave in 0..4 {
-            let script_srcs = self.active().page.script_srcs();
-            let mut ran_any = false;
-            for (nid, src) in script_srcs {
-                if executed_scripts.len() >= 24 || executed_scripts.contains(&src) {
-                    continue;
-                }
-                executed_scripts.push(src.clone());
-                ran_any = true;
-                let resolved = resolve_url(base_url, &src);
-                let req = HttpRequest {
-                    method: "GET".into(),
-                    url: resolved.clone(),
-                    headers: Vec::new(),
-                    body: Vec::new(),
-                    initiator_origin: Some(origin.clone()),
-                };
-                if let Ok(resp) = self.transport.fetch(&req) {
-                    if resp.status < 400 {
-                        let body = resp.body_text();
-                        let res = self
-                            .active_mut()
-                            .page
-                            .exec_external_script(Some(nid), &body, &resolved);
-                        if debug_js {
-                            match res {
-                                Ok(()) => eprintln!("[js ok] {src}"),
-                                Err(e) => eprintln!("[js err] {src}: {e}"),
-                            }
-                        }
-                    }
-                }
-            }
-            if !ran_any {
-                break;
-            }
+        // 3. Schedule external <script src="..."> execution.
+        // In desktop mode, return immediately after painting CSS + images so the window is live
+        // in < 0.4s and scripts execute progressively in run_event_loop() (1 script per tick).
+        // In headless mode, drain all script waves and initial rAF frames synchronously.
+        {
+            let tab = self.active_mut();
+            tab.pending_script_base = Some(base_url.to_string());
+            tab.executed_scripts.clear();
+            tab.script_waves_remaining = 4;
+        }
+        if !self.headless {
+            self.active_mut().page.ensure_layout();
+            return;
         }
 
-        // 4. Pump initial animation frames (lets Three.js / WebGL scenes render & flip splash-ready)
+        while self.step_pending_script() {}
+
+        // 4. Pump initial animation frames in headless mode (lets Three.js / WebGL scenes render & flip splash-ready)
         for frame_i in 0..6 {
             self.active_mut()
                 .page
@@ -256,7 +281,99 @@ impl Browser {
         self.active_mut().page.ensure_layout();
     }
 
+    /// Executes the next pending external `<script src="...">` for the active tab.
+    /// Returns `true` if a script was executed (or more scripts remain).
+    fn step_pending_script(&mut self) -> bool {
+        let (base_url, origin) = {
+            let tab = self.active();
+            let Some(ref b) = tab.pending_script_base else {
+                return false;
+            };
+            if tab.script_waves_remaining == 0 || tab.executed_scripts.len() >= 24 {
+                self.active_mut().pending_script_base = None;
+                return false;
+            }
+            (b.clone(), tab.origin.clone())
+        };
+
+        let next_script = {
+            let tab = self.active();
+            tab.page
+                .script_srcs()
+                .into_iter()
+                .find(|(_, src)| !tab.executed_scripts.contains(src))
+        };
+
+        let Some((nid, src)) = next_script else {
+            let tab = self.active_mut();
+            tab.script_waves_remaining = tab.script_waves_remaining.saturating_sub(1);
+            if tab.script_waves_remaining == 0 {
+                tab.pending_script_base = None;
+                return false;
+            }
+            // No new scripts discovered in this wave -> done!
+            tab.pending_script_base = None;
+            return false;
+        };
+
+        self.active_mut().executed_scripts.push(src.clone());
+        let resolved = resolve_url(&base_url, &src);
+        let req = HttpRequest {
+            method: "GET".into(),
+            url: resolved.clone(),
+            headers: Vec::new(),
+            body: Vec::new(),
+            initiator_origin: Some(origin),
+        };
+        let debug_js = std::env::var("HONEYCOMB_DEBUG_JS").is_ok();
+        if let Ok(resp) = self.transport.fetch(&req) {
+            if resp.status < 400 {
+                let body = resp.body_text();
+                self.abort_requested.set(false);
+                let res = self
+                    .active_mut()
+                    .page
+                    .exec_external_script(Some(nid), &body, &resolved);
+                if debug_js {
+                    match res {
+                        Ok(()) => eprintln!("[js ok] {src}"),
+                        Err(e) => eprintln!("[js err] {src}: {e}"),
+                    }
+                }
+                if self.abort_requested.get() {
+                    self.active_mut().pending_script_base = None;
+                    return false;
+                }
+            }
+        }
+        self.needs_redraw = true;
+        true
+    }
+
+    /// Pumps macOS/OS window events while loading so the UI never hangs or beachballs.
+    /// Returns `false` if the user closed the window or initiated a new navigation.
+    fn pump_during_load(&mut self) -> bool {
+        if !self.surface_backend.pump_events() {
+            self.running = false;
+            self.abort_requested.set(true);
+            return false;
+        }
+        while let Ok(Some(cev)) = self.surface_backend.poll_chrome_event(self.window_id) {
+            self.pending_chrome_events.borrow_mut().push_back(cev);
+            self.abort_requested.set(true);
+        }
+        while let Ok(Some(iev)) = self.surface_backend.poll_input(self.window_id) {
+            if matches!(iev.kind, InputKind::Close) {
+                self.running = false;
+                self.abort_requested.set(true);
+            }
+            self.pending_input_events.borrow_mut().push_back(iev);
+        }
+        !self.abort_requested.get()
+    }
+
     pub fn goto(&mut self, raw_url: &str) -> Result<(), String> {
+        self.abort_requested.set(false);
         let trimmed = raw_url.trim();
         // Fast in-page fragment anchor scroll (#products, #download, etc.)
         if let Some(frag) = trimmed.strip_prefix('#') {
@@ -360,7 +477,36 @@ impl Browser {
         self.load_history_url(&url)
     }
 
+    fn make_interrupt_hook(&self) -> Option<Rc<dyn Fn() -> bool>> {
+        if self.headless {
+            return None;
+        }
+        let b_ref = self.surface_backend.clone();
+        let p_chrome = self.pending_chrome_events.clone();
+        let p_input = self.pending_input_events.clone();
+        let abort_flag = self.abort_requested.clone();
+        let wid = self.window_id;
+        Some(Rc::new(move || {
+            if !b_ref.pump_events() {
+                abort_flag.set(true);
+                return false;
+            }
+            while let Ok(Some(cev)) = b_ref.poll_chrome_event(wid) {
+                p_chrome.borrow_mut().push_back(cev);
+                abort_flag.set(true);
+            }
+            while let Ok(Some(iev)) = b_ref.poll_input(wid) {
+                if matches!(iev.kind, InputKind::Close) {
+                    abort_flag.set(true);
+                }
+                p_input.borrow_mut().push_back(iev);
+            }
+            !abort_flag.get()
+        }))
+    }
+
     fn load_history_url(&mut self, url: &str) -> Result<(), String> {
+        self.abort_requested.set(false);
         let req = HttpRequest {
             method: "GET".into(),
             url: url.to_string(),
@@ -384,7 +530,8 @@ impl Browser {
     }
 
     pub fn new_tab(&mut self, url: &str) -> Result<(), String> {
-        let tab = Tab::new(self.logical_w, self.content_height(), self.transport.clone())?;
+        let mut tab = Tab::new(self.logical_w, self.content_height(), self.transport.clone())?;
+        tab.page.set_interrupt_hook(self.make_interrupt_hook());
         self.tabs.push(tab);
         self.active_tab = self.tabs.len() - 1;
         self.goto(url)
@@ -594,7 +741,7 @@ impl Browser {
             }
             InputKind::Wheel => {
                 self.active_mut().page.scroll_by(ev.delta_y * 24.0);
-                let _ = self.render_and_present();
+                self.needs_redraw = true;
             }
             InputKind::KeyDown => {
                 if self.address_focused {
@@ -605,12 +752,12 @@ impl Browser {
                         }
                         "Backspace" => {
                             self.address_text.pop();
-                            let _ = self.render_and_present();
+                            self.needs_redraw = true;
                         }
                         "Escape" => {
                             self.address_focused = false;
                             self.address_text = self.active().page.url();
-                            let _ = self.render_and_present();
+                            self.needs_redraw = true;
                         }
                         _ => {}
                     }
@@ -621,7 +768,7 @@ impl Browser {
                             let mut v = self.active().page.doc.borrow().input_value(focused);
                             v.pop();
                             self.active().page.doc.borrow_mut().set_input_value(focused, v);
-                            let _ = self.render_and_present();
+                            self.needs_redraw = true;
                         }
                     }
                 }
@@ -629,14 +776,14 @@ impl Browser {
             InputKind::TextInput => {
                 if self.address_focused {
                     self.address_text.push_str(&ev.text);
-                    let _ = self.render_and_present();
+                    self.needs_redraw = true;
                 } else {
                     let focused = self.active().page.doc.borrow().focused_node;
                     if let Some(focused) = focused {
                         let mut v = self.active().page.doc.borrow().input_value(focused);
                         v.push_str(&ev.text);
                         self.active().page.doc.borrow_mut().set_input_value(focused, v);
-                        let _ = self.render_and_present();
+                        self.needs_redraw = true;
                     }
                 }
             }
@@ -648,7 +795,14 @@ impl Browser {
     pub fn run_event_loop(&mut self) -> Result<(), String> {
         let start = std::time::Instant::now();
         while self.running && self.surface_backend.pump_events() {
+            // Drain chrome events (queued during load or newly arrived)
             while let Ok(Some(cev)) = self.surface_backend.poll_chrome_event(self.window_id) {
+                self.pending_chrome_events.borrow_mut().push_back(cev);
+            }
+            while let Some(cev) = {
+                let mut q = self.pending_chrome_events.borrow_mut();
+                q.pop_front()
+            } {
                 match cev {
                     NativeChromeEvent::Navigate(url) => {
                         let _ = self.goto(&url);
@@ -667,15 +821,45 @@ impl Browser {
                     }
                 }
             }
+            // Drain & coalesce all queued input events (so rapid trackpad scroll/resize paints ONCE per frame!)
             while let Ok(Some(ev)) = self.surface_backend.poll_input(self.window_id) {
-                self.handle_input(ev);
+                self.pending_input_events.borrow_mut().push_back(ev);
+            }
+            let mut latest_resize: Option<(u32, u32, f32)> = None;
+            while let Some(ev) = {
+                let mut q = self.pending_input_events.borrow_mut();
+                q.pop_front()
+            } {
+                if matches!(ev.kind, InputKind::Resize) {
+                    latest_resize = Some((ev.width, ev.height, ev.scale_factor));
+                } else {
+                    self.handle_input(ev);
+                }
+            }
+            if let Some((w, h, sf)) = latest_resize {
+                if sf > 0.0 {
+                    self.scale_factor = sf;
+                }
+                let _ = self.resize(w, h);
+                self.needs_redraw = false; // resize already rendered
+            }
+            if self.active().pending_script_base.is_some() {
+                self.step_pending_script();
             }
             if self.active().page.has_animation_frames() {
+                self.abort_requested.set(false);
                 let ts = start.elapsed().as_secs_f64() * 1000.0;
                 self.active_mut().page.tick_animation_frames(ts);
+                self.needs_redraw = true;
+            }
+            if self.needs_redraw {
+                self.needs_redraw = false;
                 let _ = self.render_and_present();
             }
-            std::thread::sleep(Duration::from_millis(16));
+            // Don't sleep while progressive scripts are still loading; sleep 16ms when idle
+            if self.active().pending_script_base.is_none() {
+                std::thread::sleep(Duration::from_millis(16));
+            }
         }
         let _ = self.surface_backend.destroy_surface(self.window_id);
         Ok(())

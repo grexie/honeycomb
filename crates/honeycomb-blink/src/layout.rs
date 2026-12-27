@@ -189,21 +189,41 @@ fn layout_node(
 
     match &doc.nodes[node_id].kind {
         NodeKind::Text(t) => {
-            let mut trimmed = collapse_ws(t);
-            match st.text_transform {
-                TextTransform::Uppercase => trimmed = trimmed.to_uppercase(),
-                TextTransform::Lowercase => trimmed = trimmed.to_lowercase(),
-                TextTransform::None => {}
-            }
-            if !trimmed.is_empty() {
-                let font = SkFont::new(st.font_size)
-                    .with_bold(st.font_bold)
-                    .with_monospace(st.font_monospace);
-                text_lines = wrap_text(&trimmed, content_x, content_y, content_w.max(1.0), font, st.line_height, st.text_align);
-                content_h = text_lines.len() as f32 * st.line_height;
-                let max_line_w = text_lines.iter().map(|l| l.width).fold(0.0f32, f32::max);
-                if st.width == Length::Auto && st.display == Display::Inline {
-                    box_w = max_line_w + horiz_extra;
+            if st.white_space_pre {
+                let mut trimmed = t.to_string();
+                match st.text_transform {
+                    TextTransform::Uppercase => trimmed = trimmed.to_uppercase(),
+                    TextTransform::Lowercase => trimmed = trimmed.to_lowercase(),
+                    TextTransform::None => {}
+                }
+                if !trimmed.trim().is_empty() {
+                    let font = SkFont::new(st.font_size)
+                        .with_bold(st.font_bold)
+                        .with_monospace(st.font_monospace);
+                    text_lines = wrap_text_pre(&trimmed, content_x, content_y, content_w.max(1.0), font, st.line_height, st.text_align);
+                    content_h = text_lines.len() as f32 * st.line_height;
+                    let max_line_w = text_lines.iter().map(|l| l.width).fold(0.0f32, f32::max);
+                    if st.width == Length::Auto && st.display == Display::Inline {
+                        box_w = max_line_w + horiz_extra;
+                    }
+                }
+            } else {
+                let mut trimmed = collapse_ws(t);
+                match st.text_transform {
+                    TextTransform::Uppercase => trimmed = trimmed.to_uppercase(),
+                    TextTransform::Lowercase => trimmed = trimmed.to_lowercase(),
+                    TextTransform::None => {}
+                }
+                if !trimmed.is_empty() {
+                    let font = SkFont::new(st.font_size)
+                        .with_bold(st.font_bold)
+                        .with_monospace(st.font_monospace);
+                    text_lines = wrap_text(&trimmed, content_x, content_y, content_w.max(1.0), font, st.line_height, st.text_align);
+                    content_h = text_lines.len() as f32 * st.line_height;
+                    let max_line_w = text_lines.iter().map(|l| l.width).fold(0.0f32, f32::max);
+                    if st.width == Length::Auto && st.display == Display::Inline {
+                        box_w = max_line_w + horiz_extra;
+                    }
                 }
             }
         }
@@ -354,6 +374,11 @@ fn layout_flow(
     vh: f32,
     out: &mut Vec<LayoutBox>,
 ) -> f32 {
+    // True inline formatting context for paragraphs/headings with mixed text + inline spans (`code`, `strong`, `a`, `br`).
+    if let Some(h) = try_layout_inline_paragraph(doc, styles, kids, parent_style, cx, cy, cw, out) {
+        return h;
+    }
+
     let mut cur_y = cy;
     let mut inline_x = cx;
     let mut row_h = 0.0f32;
@@ -682,16 +707,48 @@ fn layout_grid(
         .collect();
 
     let mut cur_y = cy;
-    for row in elem_kids.chunks(cols) {
-        let mut x = cx;
+    let mut rows: Vec<Vec<(usize, usize, NodeId)>> = Vec::new();
+    let mut cur_row: Vec<(usize, usize, NodeId)> = Vec::new();
+    let mut col_cursor = 0usize;
+    for &cid in &elem_kids {
+        let span = styles[cid].grid_col_span.clamp(1, cols);
+        if col_cursor + span > cols && !cur_row.is_empty() {
+            rows.push(std::mem::take(&mut cur_row));
+            col_cursor = 0;
+        }
+        cur_row.push((col_cursor, span, cid));
+        col_cursor += span;
+        if col_cursor >= cols {
+            rows.push(std::mem::take(&mut cur_row));
+            col_cursor = 0;
+        }
+    }
+    if !cur_row.is_empty() {
+        rows.push(cur_row);
+    }
+
+    let mut col_xs = Vec::with_capacity(cols);
+    let mut acc_x = cx;
+    for &w in &col_widths {
+        col_xs.push(acc_x);
+        acc_x += w + cgap;
+    }
+
+    for row in rows {
         let mut row_boxes = Vec::with_capacity(row.len());
         let mut row_h = 0.0f32;
-        for (c_idx, &cid) in row.iter().enumerate() {
-            let col_w = col_widths.get(c_idx).copied().unwrap_or(cw / cols as f32);
+        for (start_col, span, cid) in row {
+            let x = col_xs.get(start_col).copied().unwrap_or(cx);
+            let mut col_w = 0.0f32;
+            for k in 0..span {
+                col_w += col_widths.get(start_col + k).copied().unwrap_or(cw / cols as f32);
+                if k + 1 < span {
+                    col_w += cgap;
+                }
+            }
             let lb = layout_node(doc, styles, images, cid, x, cur_y, col_w, ah, cb, vw, vh);
             row_h = row_h.max(lb.rect.height);
-            x += col_w + cgap;
-            row_boxes.push((c_idx, cid, lb));
+            row_boxes.push((start_col, cid, lb));
         }
         // Stretch shorter flex-column grid cells to match the row height so footers align horizontally
         for (_c_idx, cid, mut lb) in row_boxes {
@@ -780,7 +837,7 @@ fn estimate_intrinsic_width(
             TextTransform::Lowercase => s = s.to_lowercase(),
             TextTransform::None => {}
         }
-        if s.is_empty() { 0.0 } else { (font.measure_text(&s).ceil() + 3.0).min(max_w) }
+        if s.is_empty() { 0.0 } else { (font.measure_text(&s).ceil() + 8.0).min(max_w) }
     };
     match &doc.nodes[node_id].kind {
         NodeKind::Text(t) => measure(t),
@@ -832,7 +889,25 @@ fn estimate_intrinsic_width(
             } else {
                 let mut text = String::new();
                 visible_text_content(doc, styles, node_id, &mut text);
-                measure(&text)
+                let mut best = measure(&text);
+                for &c in &doc.nodes[node_id].children {
+                    let cst = &styles[c];
+                    if cst.display == Display::None
+                        || cst.clip_hidden
+                        || matches!(cst.position, Position::Absolute | Position::Fixed)
+                    {
+                        continue;
+                    }
+                    let cw = cst.width.resolve(max_w).unwrap_or_else(|| {
+                        estimate_intrinsic_width(doc, styles, images, c, max_w)
+                            + cst.padding[1]
+                            + cst.padding[3]
+                            + cst.border_width[1]
+                            + cst.border_width[3]
+                    });
+                    best = best.max(cw + cst.margin[1] + cst.margin[3]);
+                }
+                best.min(max_w)
             }
         }
         _ => 0.0,
@@ -854,6 +929,41 @@ fn collapse_ws(s: &str) -> String {
         }
     }
     out.trim().to_string()
+}
+
+fn wrap_text_pre(
+    text: &str,
+    x: f32,
+    y: f32,
+    max_w: f32,
+    font: SkFont,
+    line_height: f32,
+    align: TextAlign,
+) -> Vec<TextLine> {
+    let mut lines = Vec::new();
+    let mut cur_y = y;
+    for raw_line in text.split('\n') {
+        if raw_line.is_empty() {
+            cur_y += line_height;
+            continue;
+        }
+        let lw = font.measure_text(raw_line);
+        if lw <= max_w {
+            let lx = align_x(x, max_w, lw, align);
+            lines.push(TextLine {
+                text: raw_line.to_string(),
+                x: lx,
+                y: cur_y,
+                width: lw,
+            });
+            cur_y += line_height;
+        } else {
+            let sub = wrap_text(raw_line, x, cur_y, max_w, font, line_height, align);
+            cur_y += sub.len() as f32 * line_height;
+            lines.extend(sub);
+        }
+    }
+    lines
 }
 
 fn wrap_text(
@@ -910,4 +1020,274 @@ fn align_x(x: f32, max_w: f32, line_w: f32, align: TextAlign) -> f32 {
         TextAlign::Center => x + ((max_w - line_w) * 0.5).max(0.0),
         TextAlign::Right => x + (max_w - line_w).max(0.0),
     }
+}
+
+fn is_plain_inline_tree(doc: &Document, styles: &[ComputedStyle], nid: NodeId) -> bool {
+    let st = &styles[nid];
+    if st.display == Display::None || st.clip_hidden {
+        return true;
+    }
+    if matches!(st.position, Position::Absolute | Position::Fixed) {
+        return false;
+    }
+    match &doc.nodes[nid].kind {
+        NodeKind::Text(_) | NodeKind::Comment(_) => true,
+        NodeKind::Element { tag, .. } => {
+            if tag == "br" {
+                return true;
+            }
+            if matches!(tag.as_str(), "img" | "svg" | "canvas" | "input" | "button" | "hr") {
+                return false;
+            }
+            if st.display != Display::Inline {
+                return false;
+            }
+            if st.background_color.a > 0
+                || st.background_gradient.is_some()
+                || st.mask_image.is_some()
+                || st.border_width.iter().any(|&w| w > 0.0)
+                || st.padding.iter().any(|&p| p > 0.0)
+                || st.width != Length::Auto
+            {
+                return false;
+            }
+            doc.nodes[nid]
+                .children
+                .iter()
+                .all(|&c| is_plain_inline_tree(doc, styles, c))
+        }
+        NodeKind::Document => false,
+    }
+}
+
+enum InlineAtom {
+    Br,
+    Word {
+        node_id: NodeId,
+        text: String,
+        leading_space: bool,
+        font: SkFont,
+        line_height: f32,
+    },
+}
+
+fn collect_inline_atoms(
+    doc: &Document,
+    styles: &[ComputedStyle],
+    nid: NodeId,
+    atoms: &mut Vec<InlineAtom>,
+    pending_space: &mut bool,
+) {
+    let st = &styles[nid];
+    if st.display == Display::None || st.clip_hidden {
+        return;
+    }
+    match &doc.nodes[nid].kind {
+        NodeKind::Text(raw) => {
+            if raw.is_empty() {
+                return;
+            }
+            let starts_ws = raw.chars().next().map(|c| c.is_whitespace()).unwrap_or(false);
+            let ends_ws = raw.chars().last().map(|c| c.is_whitespace()).unwrap_or(false);
+            if starts_ws {
+                *pending_space = true;
+            }
+            let font = SkFont::new(st.font_size)
+                .with_bold(st.font_bold)
+                .with_monospace(st.font_monospace);
+            let mut had_word = false;
+            for word in raw.split_whitespace() {
+                let mut w = word.to_string();
+                match st.text_transform {
+                    TextTransform::Uppercase => w = w.to_uppercase(),
+                    TextTransform::Lowercase => w = w.to_lowercase(),
+                    TextTransform::None => {}
+                }
+                atoms.push(InlineAtom::Word {
+                    node_id: nid,
+                    text: w,
+                    leading_space: had_word || *pending_space,
+                    font,
+                    line_height: st.line_height,
+                });
+                had_word = true;
+                *pending_space = false;
+            }
+            if ends_ws {
+                *pending_space = true;
+            }
+        }
+        NodeKind::Element { tag, .. } if tag == "br" => {
+            atoms.push(InlineAtom::Br);
+            *pending_space = false;
+        }
+        NodeKind::Element { .. } => {
+            for &c in &doc.nodes[nid].children {
+                collect_inline_atoms(doc, styles, c, atoms, pending_space);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Flows mixed inline text + formatting elements (`<code>`, `<strong>`, `<a>`, `<span>`, `<br>`)
+/// along a shared word-wrapping line cursor so words never collide or break into separate columns.
+#[allow(clippy::too_many_arguments)]
+fn try_layout_inline_paragraph(
+    doc: &Document,
+    styles: &[ComputedStyle],
+    kids: &[NodeId],
+    parent_style: &ComputedStyle,
+    cx: f32,
+    cy: f32,
+    cw: f32,
+    out: &mut Vec<LayoutBox>,
+) -> Option<f32> {
+    if kids.len() < 2 {
+        return None;
+    }
+    let has_inline_elem = kids.iter().any(|&c| {
+        matches!(doc.nodes[c].kind, NodeKind::Element { .. })
+            && doc.nodes[c].tag() != Some("br")
+    });
+    if !has_inline_elem {
+        return None;
+    }
+    if !kids.iter().all(|&c| is_plain_inline_tree(doc, styles, c)) {
+        return None;
+    }
+
+    let mut atoms = Vec::new();
+    let mut pending_space = false;
+    for &cid in kids {
+        collect_inline_atoms(doc, styles, cid, &mut atoms, &mut pending_space);
+    }
+    if atoms.is_empty() {
+        return Some(0.0);
+    }
+
+    // Group adjacent words of the same node on the same visual line into coalesced TextLine runs.
+    struct Seg {
+        node_id: NodeId,
+        text: String,
+        x: f32,
+        y: f32,
+        width: f32,
+        line_h: f32,
+    }
+    let mut visual_lines: Vec<(Vec<Seg>, f32, f32)> = Vec::new(); // (segs, line_w, line_h)
+    let mut cur_segs: Vec<Seg> = Vec::new();
+    let mut line_x = 0.0f32;
+    let mut line_h = parent_style.line_height;
+    let mut cur_y = cy;
+
+    let flush_line = |visual_lines: &mut Vec<(Vec<Seg>, f32, f32)>,
+                      cur_segs: &mut Vec<Seg>,
+                      line_x: &mut f32,
+                      line_h: &mut f32,
+                      cur_y: &mut f32,
+                      default_lh: f32| {
+        if !cur_segs.is_empty() {
+            visual_lines.push((std::mem::take(cur_segs), *line_x, *line_h));
+            *cur_y += *line_h;
+        } else {
+            *cur_y += default_lh;
+        }
+        *line_x = 0.0;
+        *line_h = default_lh;
+    };
+
+    for atom in atoms {
+        match atom {
+            InlineAtom::Br => {
+                flush_line(
+                    &mut visual_lines,
+                    &mut cur_segs,
+                    &mut line_x,
+                    &mut line_h,
+                    &mut cur_y,
+                    parent_style.line_height,
+                );
+            }
+            InlineAtom::Word {
+                node_id,
+                text,
+                leading_space,
+                font,
+                line_height,
+            } => {
+                let space_w = if leading_space && !cur_segs.is_empty() {
+                    font.char_advance(' ')
+                } else {
+                    0.0
+                };
+                let ww = font.measure_text(&text);
+                if !cur_segs.is_empty() && line_x + space_w + ww > cw + 0.5 {
+                    flush_line(
+                        &mut visual_lines,
+                        &mut cur_segs,
+                        &mut line_x,
+                        &mut line_h,
+                        &mut cur_y,
+                        parent_style.line_height,
+                    );
+                }
+                let eff_space = if leading_space && !cur_segs.is_empty() {
+                    font.char_advance(' ')
+                } else {
+                    0.0
+                };
+                if let Some(last) = cur_segs.last_mut() {
+                    if last.node_id == node_id {
+                        if leading_space {
+                            last.text.push(' ');
+                        }
+                        last.text.push_str(&text);
+                        last.width = font.measure_text(&last.text);
+                        line_x = last.x + last.width;
+                        line_h = line_h.max(line_height);
+                        continue;
+                    }
+                }
+                let sx = line_x + eff_space;
+                cur_segs.push(Seg {
+                    node_id,
+                    text,
+                    x: sx,
+                    y: cur_y,
+                    width: ww,
+                    line_h: line_height,
+                });
+                line_x = sx + ww;
+                line_h = line_h.max(line_height);
+            }
+        }
+    }
+    if !cur_segs.is_empty() {
+        visual_lines.push((cur_segs, line_x, line_h));
+        cur_y += line_h;
+    }
+
+    // Apply horizontal alignment per visual line and emit LayoutBoxes per text node so colors/fonts/click hit-testing all work.
+    for (segs, total_w, _lh) in visual_lines {
+        let base_x = align_x(cx, cw, total_w, parent_style.text_align);
+        for seg in segs {
+            let abs_x = base_x + seg.x;
+            let r = SkRect::from_xywh(abs_x, seg.y, seg.width, seg.line_h);
+            out.push(LayoutBox {
+                node_id: seg.node_id,
+                rect: r,
+                content_rect: r,
+                text_lines: vec![TextLine {
+                    text: seg.text,
+                    x: abs_x,
+                    y: seg.y,
+                    width: seg.width,
+                }],
+                children: Vec::new(),
+            });
+        }
+    }
+
+    Some((cur_y - cy).max(0.0))
 }

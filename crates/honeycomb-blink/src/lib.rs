@@ -68,6 +68,11 @@ impl BlinkPage {
         self.events.borrow_mut().fetcher = Some(fetcher);
     }
 
+    pub fn set_interrupt_hook(&mut self, hook: Option<Rc<dyn Fn() -> bool>>) {
+        self.events.borrow_mut().interrupt_hook = hook.clone();
+        self.isolate.set_interrupt_hook(hook);
+    }
+
     pub fn has_animation_frames(&self) -> bool {
         !self.events.borrow().raf_callbacks.is_empty()
     }
@@ -247,14 +252,17 @@ impl BlinkPage {
 
         let prev_storage = self.events.borrow().local_storage.clone();
         let prev_fetcher = self.events.borrow().fetcher.clone();
+        let prev_hook = self.events.borrow().interrupt_hook.clone();
         self.doc = Rc::new(RefCell::new(parsed));
         self.events = Rc::new(RefCell::new(EventRegistry {
             local_storage: prev_storage,
             fetcher: prev_fetcher,
+            interrupt_hook: prev_hook.clone(),
             ..Default::default()
         }));
         self.canvases = Rc::new(RefCell::new(CanvasRegistry::default()));
         self.isolate = Isolate::new(IsolateConfig::default())?;
+        self.isolate.set_interrupt_hook(prev_hook);
         install_dom_bindings(
             &mut self.isolate,
             self.doc.clone(),
@@ -322,6 +330,7 @@ impl BlinkPage {
             &canvas_imgs,
             tree,
             self.scroll_y,
+            self.viewport_h as f32,
         );
         let mut canvas = surface.canvas();
         canvas.save();
