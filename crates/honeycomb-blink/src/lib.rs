@@ -8,7 +8,7 @@ pub mod layout;
 pub mod paint;
 pub mod webgl_bindings;
 
-use bindings::{dispatch_dom_event, install_dom_bindings, EventRegistry};
+use bindings::{dispatch_dom_event, install_dom_bindings, EventRegistry, ResourceFetcher};
 use css::{compute_styles, ComputedStyle};
 use dom::{Document, NodeId};
 use html::parse_html;
@@ -64,6 +64,40 @@ impl BlinkPage {
         })
     }
 
+    pub fn set_fetcher(&mut self, fetcher: ResourceFetcher) {
+        self.events.borrow_mut().fetcher = Some(fetcher);
+    }
+
+    pub fn has_animation_frames(&self) -> bool {
+        !self.events.borrow().raf_callbacks.is_empty()
+    }
+
+    pub fn tick_animation_frames(&mut self, timestamp_ms: f64) {
+        let cbs = std::mem::take(&mut self.events.borrow_mut().raf_callbacks);
+        let debug = std::env::var("HONEYCOMB_DEBUG_JS").is_ok();
+        if debug && !cbs.is_empty() {
+            eprintln!("[raf tick] t={timestamp_ms:.1}ms count={}", cbs.len());
+        }
+        for (_, cb) in cbs {
+            let res = self.isolate.call_value(
+                cb,
+                solid_v8::JsValue::Undefined,
+                &[solid_v8::JsValue::from_f64(timestamp_ms)],
+            );
+            if let Err(e) = res {
+                if debug {
+                    eprintln!("[raf err] {e}");
+                }
+            }
+        }
+        for _ in 0..8 {
+            let _ = self.isolate.drain_microtasks();
+            let _ = self.isolate.run_due_timers(50);
+            let _ = self.isolate.drain_microtasks();
+        }
+        self.doc.borrow_mut().dirty = true;
+    }
+
     pub fn add_stylesheet(&mut self, css: String) {
         self.external_stylesheets.push(css);
         self.doc.borrow_mut().dirty = true;
@@ -108,25 +142,47 @@ impl BlinkPage {
         urls
     }
 
-    pub fn script_srcs(&self) -> Vec<String> {
-        self.doc
-            .borrow()
-            .nodes
-            .iter()
-            .filter(|n| {
-                n.tag() == Some("script")
-                    && !matches!(
-                        n.attr("type").map(|t| t.to_ascii_lowercase()).as_deref(),
-                        Some("application/ld+json" | "application/json" | "importmap")
-                    )
-            })
-            .filter_map(|n| n.attr("src").map(|s| s.to_string()))
-            .collect()
+    pub fn script_srcs(&self) -> Vec<(NodeId, String)> {
+        let doc = self.doc.borrow();
+        let mut sync_scripts = Vec::new();
+        let mut deferred_scripts = Vec::new();
+        for n in &doc.nodes {
+            if n.tag() != Some("script") {
+                continue;
+            }
+            if matches!(
+                n.attr("type").map(|t| t.to_ascii_lowercase()).as_deref(),
+                Some("application/ld+json" | "application/json" | "importmap")
+            ) {
+                continue;
+            }
+            if let Some(src) = n.attr("src") {
+                if n.attr("defer").is_some() || n.attr("async").is_some() {
+                    deferred_scripts.push((n.id, src.to_string()));
+                } else {
+                    sync_scripts.push((n.id, src.to_string()));
+                }
+            }
+        }
+        // HTML5 §4.12.1.1: parser-blocking scripts execute before deferred/async scripts.
+        sync_scripts.extend(deferred_scripts);
+        sync_scripts
     }
 
-    pub fn exec_external_script(&mut self, code: &str, name: &str) -> Result<(), V8Error> {
+    pub fn exec_external_script(
+        &mut self,
+        nid: Option<NodeId>,
+        code: &str,
+        name: &str,
+    ) -> Result<(), V8Error> {
+        self.doc.borrow_mut().current_script = nid;
         let res = self.isolate.eval(code, name);
-        let _ = self.isolate.run_pending_timers();
+        for _ in 0..8 {
+            let _ = self.isolate.drain_microtasks();
+            let _ = self.isolate.run_due_timers(50);
+            let _ = self.isolate.drain_microtasks();
+        }
+        self.doc.borrow_mut().current_script = None;
         self.doc.borrow_mut().dirty = true;
         res.map(|_| ())
     }
@@ -147,6 +203,26 @@ impl BlinkPage {
         self.viewport_h = height.max(1);
         self.isolate.set_global("innerWidth", solid_v8::JsValue::Smi(self.viewport_w as i32));
         self.isolate.set_global("innerHeight", solid_v8::JsValue::Smi(self.viewport_h as i32));
+        let ros = self.events.borrow().resize_observers.clone();
+        if !ros.is_empty() {
+            if let Ok(entries) = self.isolate.heap.alloc(solid_v8::ObjectKind::Array(Vec::new()), None) {
+                for cb in ros {
+                    let _ = self.isolate.call_value(
+                        cb,
+                        solid_v8::JsValue::Undefined,
+                        &[solid_v8::JsValue::Object(entries)],
+                    );
+                }
+            }
+        }
+        let _ = dispatch_dom_event(
+            &mut self.isolate,
+            &self.doc,
+            &self.events,
+            &self.canvases,
+            0,
+            "resize",
+        );
         self.doc.borrow_mut().dirty = true;
     }
 
@@ -170,9 +246,11 @@ impl BlinkPage {
             .collect();
 
         let prev_storage = self.events.borrow().local_storage.clone();
+        let prev_fetcher = self.events.borrow().fetcher.clone();
         self.doc = Rc::new(RefCell::new(parsed));
         self.events = Rc::new(RefCell::new(EventRegistry {
             local_storage: prev_storage,
+            fetcher: prev_fetcher,
             ..Default::default()
         }));
         self.canvases = Rc::new(RefCell::new(CanvasRegistry::default()));
@@ -226,6 +304,17 @@ impl BlinkPage {
             .filter(|c| c.a > 0)
             .unwrap_or(SkColor::WHITE);
         let canvas_imgs = self.canvases.borrow_mut().snapshot_images();
+        // Sync any dynamically JS-loaded <img> elements into the page image cache
+        {
+            let ev = self.events.borrow();
+            for (&nid, img) in &ev.loaded_images {
+                if let Some(src) = doc_ref.nodes.get(nid).and_then(|n| n.attr("src")) {
+                    if !self.images.contains_key(src) {
+                        self.images.insert(src.to_string(), img.clone());
+                    }
+                }
+            }
+        }
         let pic = paint_layout(
             &doc_ref,
             &self.styles,

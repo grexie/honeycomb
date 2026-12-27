@@ -49,7 +49,7 @@ pub enum Stmt {
         body: Box<Stmt>,
     },
     ForOf {
-        binding: String,
+        binding: Pattern,
         iterable: Expr,
         body: Box<Stmt>,
         is_for_in: bool,
@@ -58,13 +58,17 @@ pub enum Stmt {
         discriminant: Expr,
         cases: Vec<(Option<Expr>, Vec<Stmt>)>,
     },
-    Break,
-    Continue,
+    Labeled {
+        label: String,
+        body: Box<Stmt>,
+    },
+    Break(Option<String>),
+    Continue(Option<String>),
     Return(Option<Expr>),
     Throw(Expr),
     Try {
         body: Vec<Stmt>,
-        catch_param: Option<String>,
+        catch_param: Option<Pattern>,
         catch_body: Option<Vec<Stmt>>,
         finally_body: Option<Vec<Stmt>>,
     },
@@ -72,20 +76,25 @@ pub enum Stmt {
         name: String,
         params: Vec<Param>,
         body: Vec<Stmt>,
+        is_async: bool,
     },
     ClassDecl {
         name: String,
-        super_class: Option<String>,
+        super_class: Option<Box<Expr>>,
         constructor: Option<(Vec<Param>, Vec<Stmt>)>,
         methods: Vec<(String, Vec<Param>, Vec<Stmt>, bool)>, // (name, params, body, is_static)
+        static_fields: Vec<(String, Expr)>,
+        static_blocks: Vec<Vec<Stmt>>,
     },
 }
 
 #[derive(Debug, Clone)]
 pub enum Pattern {
     Ident(String),
-    Array(Vec<Option<String>>),
-    Object(Vec<(String, String)>),
+    Array(Vec<Option<Pattern>>),
+    Object(Vec<(String, Pattern)>),
+    Rest(Box<Pattern>),
+    Default(Box<Pattern>, Expr),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,14 +148,29 @@ pub enum AssignOp {
     Mul,
     Div,
     Mod,
+    Pow,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
+    Ushr,
     And,
     Or,
     Nullish,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MethodKind {
+    Normal,
+    Getter,
+    Setter,
+}
+
 #[derive(Debug, Clone)]
 pub enum ObjectProp {
     KeyValue { key: Expr, value: Expr, computed: bool },
+    Accessor { key: String, func: Expr, is_setter: bool },
     Spread(Expr),
 }
 
@@ -159,6 +183,7 @@ pub enum Expr {
     String(String),
     Regex(String, String),
     This,
+    Super,
     Ident(String),
     Template {
         quasis: Vec<String>,
@@ -171,7 +196,18 @@ pub enum Expr {
         params: Vec<Param>,
         body: Vec<Stmt>,
         is_arrow: bool,
+        is_async: bool,
     },
+    Class {
+        name: Option<String>,
+        super_class: Option<Box<Expr>>,
+        constructor: Option<(Vec<Param>, Vec<Stmt>)>,
+        methods: Vec<(String, Vec<Param>, Vec<Stmt>, bool)>,
+        static_fields: Vec<(String, Expr)>,
+        static_blocks: Vec<Vec<Stmt>>,
+    },
+    Yield(Option<Box<Expr>>),
+    Await(Box<Expr>),
     Unary {
         op: UnaryOp,
         expr: Box<Expr>,

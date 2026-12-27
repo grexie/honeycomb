@@ -43,8 +43,24 @@ pub struct Tab {
 }
 
 impl Tab {
-    fn new(width: u32, height: u32) -> Result<Self, String> {
-        let page = BlinkPage::new(width, height).map_err(|e| e.to_string())?;
+    fn new(width: u32, height: u32, transport: Arc<dyn NetworkTransport>) -> Result<Self, String> {
+        let mut page = BlinkPage::new(width, height).map_err(|e| e.to_string())?;
+        let t = transport.clone();
+        page.set_fetcher(std::rc::Rc::new(move |url: &str| {
+            let req = HttpRequest {
+                method: "GET".into(),
+                url: url.to_string(),
+                headers: Vec::new(),
+                body: Vec::new(),
+                initiator_origin: None,
+            };
+            let resp = t.fetch(&req)?;
+            let ct = resp
+                .header("content-type")
+                .unwrap_or("application/octet-stream")
+                .to_string();
+            Ok((resp.status, ct, resp.body))
+        }));
         Ok(Self {
             page,
             history: Vec::new(),
@@ -103,7 +119,7 @@ impl Browser {
         } else {
             logical_h
         };
-        let tab = Tab::new(logical_w, content_h)?;
+        let tab = Tab::new(logical_w, content_h, config.transport.clone())?;
         let mut browser = Self {
             surface_backend: backend,
             window_id,
@@ -189,23 +205,52 @@ impl Browser {
             }
         }
 
-        // 3. Fetch and execute external <script src="..."> in document order
-        let script_srcs = self.active().page.script_srcs();
-        for src in script_srcs.into_iter().take(16) {
-            let resolved = resolve_url(base_url, &src);
-            let req = HttpRequest {
-                method: "GET".into(),
-                url: resolved.clone(),
-                headers: Vec::new(),
-                body: Vec::new(),
-                initiator_origin: Some(origin.clone()),
-            };
-            if let Ok(resp) = self.transport.fetch(&req) {
-                if resp.status < 400 {
-                    let body = resp.body_text();
-                    let _ = self.active_mut().page.exec_external_script(&body, &resolved);
+        // 3. Fetch and execute external <script src="..."> in document order (including dynamic chunks)
+        let debug_js = std::env::var("HONEYCOMB_DEBUG_JS").is_ok();
+        let mut executed_scripts: Vec<String> = Vec::new();
+        for _wave in 0..4 {
+            let script_srcs = self.active().page.script_srcs();
+            let mut ran_any = false;
+            for (nid, src) in script_srcs {
+                if executed_scripts.len() >= 24 || executed_scripts.contains(&src) {
+                    continue;
+                }
+                executed_scripts.push(src.clone());
+                ran_any = true;
+                let resolved = resolve_url(base_url, &src);
+                let req = HttpRequest {
+                    method: "GET".into(),
+                    url: resolved.clone(),
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                    initiator_origin: Some(origin.clone()),
+                };
+                if let Ok(resp) = self.transport.fetch(&req) {
+                    if resp.status < 400 {
+                        let body = resp.body_text();
+                        let res = self
+                            .active_mut()
+                            .page
+                            .exec_external_script(Some(nid), &body, &resolved);
+                        if debug_js {
+                            match res {
+                                Ok(()) => eprintln!("[js ok] {src}"),
+                                Err(e) => eprintln!("[js err] {src}: {e}"),
+                            }
+                        }
+                    }
                 }
             }
+            if !ran_any {
+                break;
+            }
+        }
+
+        // 4. Pump initial animation frames (lets Three.js / WebGL scenes render & flip splash-ready)
+        for frame_i in 0..6 {
+            self.active_mut()
+                .page
+                .tick_animation_frames((frame_i as f64) * 16.666);
         }
 
         self.active_mut().page.ensure_layout();
@@ -339,7 +384,7 @@ impl Browser {
     }
 
     pub fn new_tab(&mut self, url: &str) -> Result<(), String> {
-        let tab = Tab::new(self.logical_w, self.content_height())?;
+        let tab = Tab::new(self.logical_w, self.content_height(), self.transport.clone())?;
         self.tabs.push(tab);
         self.active_tab = self.tabs.len() - 1;
         self.goto(url)
@@ -601,6 +646,7 @@ impl Browser {
 
     /// Runs the native `solid-ui` interactive desktop event loop until the window closes.
     pub fn run_event_loop(&mut self) -> Result<(), String> {
+        let start = std::time::Instant::now();
         while self.running && self.surface_backend.pump_events() {
             while let Ok(Some(cev)) = self.surface_backend.poll_chrome_event(self.window_id) {
                 match cev {
@@ -623,6 +669,11 @@ impl Browser {
             }
             while let Ok(Some(ev)) = self.surface_backend.poll_input(self.window_id) {
                 self.handle_input(ev);
+            }
+            if self.active().page.has_animation_frames() {
+                let ts = start.elapsed().as_secs_f64() * 1000.0;
+                self.active_mut().page.tick_animation_frames(ts);
+                let _ = self.render_and_present();
             }
             std::thread::sleep(Duration::from_millis(16));
         }

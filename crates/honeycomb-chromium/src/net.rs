@@ -76,10 +76,17 @@ impl NetworkTransport for DefaultNetworkTransport {
             if let Some(rest) = current_url.strip_prefix("data:") {
                 return decode_data_url(&current_url, rest);
             }
-            if let Some(path) = current_url.strip_prefix("file://") {
+            if let Some(raw_path) = current_url.strip_prefix("file://") {
                 if !self.allow_file_urls {
                     return Err("file:// access denied by security policy".into());
                 }
+                let path = raw_path
+                    .split('#')
+                    .next()
+                    .unwrap_or(raw_path)
+                    .split('?')
+                    .next()
+                    .unwrap_or(raw_path);
                 let body = std::fs::read(path)
                     .map_err(|e| format!("failed to read '{path}': {e}"))?;
                 return Ok(HttpResponse {

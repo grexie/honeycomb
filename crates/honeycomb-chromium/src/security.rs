@@ -75,7 +75,9 @@ impl Origin {
     }
 
     pub fn is_public_web(&self) -> bool {
-        !self.opaque && matches!(self.scheme.as_str(), "http" | "https")
+        !self.opaque
+            && matches!(self.scheme.as_str(), "http" | "https")
+            && !matches!(self.host.as_str(), "localhost" | "127.0.0.1" | "::1")
     }
 
     pub fn serialize(&self) -> String {

@@ -3,6 +3,7 @@
 
 use crate::bytecode::BytecodeChunk;
 use crate::value::{JsValue, MapId, ObjId, V8Error};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -41,16 +42,163 @@ pub enum PromiseState {
     Rejected(JsValue),
 }
 
+/// TypedArray element kind (ES2022).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypedArrayKind {
+    Int8,
+    Uint8,
+    Uint8Clamped,
+    Int16,
+    Uint16,
+    Int32,
+    Uint32,
+    Float32,
+    Float64,
+}
+
+impl TypedArrayKind {
+    #[inline]
+    pub fn bytes_per_element(self) -> usize {
+        match self {
+            Self::Int8 | Self::Uint8 | Self::Uint8Clamped => 1,
+            Self::Int16 | Self::Uint16 => 2,
+            Self::Int32 | Self::Uint32 | Self::Float32 => 4,
+            Self::Float64 => 8,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Int8 => "Int8Array",
+            Self::Uint8 => "Uint8Array",
+            Self::Uint8Clamped => "Uint8ClampedArray",
+            Self::Int16 => "Int16Array",
+            Self::Uint16 => "Uint16Array",
+            Self::Int32 => "Int32Array",
+            Self::Uint32 => "Uint32Array",
+            Self::Float32 => "Float32Array",
+            Self::Float64 => "Float64Array",
+        }
+    }
+
+    pub fn read(self, bytes: &[u8], byte_offset: usize, idx: usize) -> JsValue {
+        let bpe = self.bytes_per_element();
+        let off = byte_offset + idx * bpe;
+        if off + bpe > bytes.len() {
+            return JsValue::Undefined;
+        }
+        match self {
+            Self::Int8 => JsValue::Smi(bytes[off] as i8 as i32),
+            Self::Uint8 | Self::Uint8Clamped => JsValue::Smi(bytes[off] as i32),
+            Self::Int16 => JsValue::Smi(i16::from_le_bytes([bytes[off], bytes[off + 1]]) as i32),
+            Self::Uint16 => JsValue::Smi(u16::from_le_bytes([bytes[off], bytes[off + 1]]) as i32),
+            Self::Int32 => JsValue::Smi(i32::from_le_bytes([
+                bytes[off],
+                bytes[off + 1],
+                bytes[off + 2],
+                bytes[off + 3],
+            ])),
+            Self::Uint32 => JsValue::from_f64(u32::from_le_bytes([
+                bytes[off],
+                bytes[off + 1],
+                bytes[off + 2],
+                bytes[off + 3],
+            ]) as f64),
+            Self::Float32 => JsValue::from_f64(f32::from_le_bytes([
+                bytes[off],
+                bytes[off + 1],
+                bytes[off + 2],
+                bytes[off + 3],
+            ]) as f64),
+            Self::Float64 => JsValue::from_f64(f64::from_le_bytes([
+                bytes[off],
+                bytes[off + 1],
+                bytes[off + 2],
+                bytes[off + 3],
+                bytes[off + 4],
+                bytes[off + 5],
+                bytes[off + 6],
+                bytes[off + 7],
+            ])),
+        }
+    }
+
+    pub fn write(self, bytes: &mut [u8], byte_offset: usize, idx: usize, val: &JsValue) {
+        let bpe = self.bytes_per_element();
+        let off = byte_offset + idx * bpe;
+        if off + bpe > bytes.len() {
+            return;
+        }
+        let n = val.to_f64();
+        match self {
+            Self::Int8 => bytes[off] = (n as i32 as i8) as u8,
+            Self::Uint8 => bytes[off] = n as i32 as u8,
+            Self::Uint8Clamped => {
+                bytes[off] = if n.is_nan() || n <= 0.0 {
+                    0
+                } else if n >= 255.0 {
+                    255
+                } else {
+                    n.round() as u8
+                };
+            }
+            Self::Int16 => {
+                let b = (n as i32 as i16).to_le_bytes();
+                bytes[off..off + 2].copy_from_slice(&b);
+            }
+            Self::Uint16 => {
+                let b = (n as i32 as u16).to_le_bytes();
+                bytes[off..off + 2].copy_from_slice(&b);
+            }
+            Self::Int32 => {
+                let b = (n as i64 as i32).to_le_bytes();
+                bytes[off..off + 4].copy_from_slice(&b);
+            }
+            Self::Uint32 => {
+                let b = (n as i64 as u32).to_le_bytes();
+                bytes[off..off + 4].copy_from_slice(&b);
+            }
+            Self::Float32 => {
+                let b = (n as f32).to_le_bytes();
+                bytes[off..off + 4].copy_from_slice(&b);
+            }
+            Self::Float64 => {
+                let b = n.to_le_bytes();
+                bytes[off..off + 8].copy_from_slice(&b);
+            }
+        }
+    }
+}
+
 /// Specialized object representation on the V8 heap.
 #[derive(Debug, Clone)]
 pub enum ObjectKind {
     Ordinary,
     Array(Vec<JsValue>),
+    ArrayBuffer(Rc<RefCell<Vec<u8>>>),
+    TypedArray {
+        kind: TypedArrayKind,
+        buffer: ObjId,
+        byte_offset: usize,
+        length: usize,
+    },
+    DataView {
+        buffer: ObjId,
+        byte_offset: usize,
+        byte_length: usize,
+    },
     Function(JsClosure),
     NativeFunction { name: String, id: u32 },
+    BoundFunction {
+        target: ObjId,
+        bound_this: JsValue,
+        bound_args: Vec<JsValue>,
+    },
     Promise(PromiseState),
     Map(Vec<(String, JsValue)>),
+    WeakMap(Vec<(ObjId, JsValue)>),
     Set(Vec<JsValue>),
+    Proxy { target: ObjId, handler: ObjId },
     RegExp { pattern: String, flags: String },
     Error { name: String, message: String },
     /// Embedder / Blink DOM host object handle (e.g. Document, Element, Text, Event, Window).
@@ -63,6 +211,7 @@ pub struct JsObject {
     pub map_id: MapId,
     pub slots: Vec<JsValue>,
     pub prototype: Option<ObjId>,
+    pub accessors: Option<Box<HashMap<String, (Option<ObjId>, Option<ObjId>)>>>,
     pub kind: ObjectKind,
     pub marked: bool,
 }
@@ -136,6 +285,8 @@ impl Heap {
         let mut bytes = 64 + obj.slots.iter().map(Self::estimate_value_bytes).sum::<usize>();
         bytes += match &obj.kind {
             ObjectKind::Array(v) => 24 + v.iter().map(Self::estimate_value_bytes).sum::<usize>(),
+            ObjectKind::ArrayBuffer(buf) => 32 + buf.borrow().len(),
+            ObjectKind::TypedArray { .. } | ObjectKind::DataView { .. } => 48,
             ObjectKind::Map(m) => {
                 24 + m
                     .iter()
@@ -160,11 +311,18 @@ impl Heap {
             map_id: self.root_map,
             slots: Vec::new(),
             prototype,
+            accessors: None,
             kind,
             marked: false,
         };
         let obj_bytes = Self::estimate_object_bytes(&obj);
         if self.live_bytes.saturating_add(obj_bytes) > self.max_bytes {
+            if std::env::var("HONEYCOMB_DEBUG_JS").is_ok() {
+                eprintln!(
+                    "[heap bytes exceeded] live_count={} live_bytes={} obj_bytes={} max={}",
+                    self.live_count, self.live_bytes, obj_bytes, self.max_bytes
+                );
+            }
             return Err(V8Error::HeapLimitExceeded(self.max_bytes));
         }
         self.live_count += 1;
@@ -202,6 +360,72 @@ impl Heap {
         let obj = self.get(id)?;
         let slot = self.own_slot(obj.map_id, key)?;
         obj.slots.get(slot).cloned()
+    }
+
+    /// Walks the prototype chain to locate a cacheable property slot `(holder_id, holder_map, slot)`
+    /// provided no object along the chain has custom accessors or Proxy traps.
+    pub fn find_cacheable_slot(&self, id: ObjId, key: &str) -> Option<(ObjId, MapId, usize)> {
+        let mut cur = Some(id);
+        let mut hops = 0;
+        while let Some(oid) = cur {
+            if hops > 16 {
+                break;
+            }
+            hops += 1;
+            let obj = self.get(oid)?;
+            if obj.accessors.is_some() || matches!(obj.kind, ObjectKind::Proxy { .. }) {
+                return None;
+            }
+            if let Some(slot) = self.own_slot(obj.map_id, key) {
+                return Some((oid, obj.map_id, slot));
+            }
+            cur = obj.prototype;
+        }
+        None
+    }
+
+    /// Installs a getter and/or setter accessor on `id` for `key`.
+    pub fn define_accessor(
+        &mut self,
+        id: ObjId,
+        key: &str,
+        getter: Option<ObjId>,
+        setter: Option<ObjId>,
+    ) {
+        if let Some(obj) = self.get_mut(id) {
+            let map = obj.accessors.get_or_insert_with(|| Box::new(HashMap::new()));
+            let entry = map.entry(key.to_string()).or_insert((None, None));
+            if getter.is_some() {
+                entry.0 = getter;
+            }
+            if setter.is_some() {
+                entry.1 = setter;
+            }
+        }
+    }
+
+    /// Walks the prototype chain to find an accessor `(getter, setter)` for `key`.
+    pub fn find_accessor(&self, id: ObjId, key: &str) -> Option<(Option<ObjId>, Option<ObjId>)> {
+        let mut cur = Some(id);
+        let mut hops = 0;
+        while let Some(oid) = cur {
+            if hops > 32 {
+                break;
+            }
+            hops += 1;
+            let obj = self.get(oid)?;
+            if let Some(ref accs) = obj.accessors {
+                if let Some(&pair) = accs.get(key) {
+                    return Some(pair);
+                }
+            }
+            // Own data property shadows any inherited accessor on a parent prototype.
+            if self.own_slot(obj.map_id, key).is_some() {
+                return None;
+            }
+            cur = obj.prototype;
+        }
+        None
     }
 
     /// Prototype-chain property lookup.
@@ -326,6 +550,13 @@ impl Heap {
         if let Some(mc) = self.maps.get(obj.map_id.0 as usize) {
             out.extend(mc.property_order.iter().cloned());
         }
+        if let Some(ref accs) = obj.accessors {
+            for k in accs.keys() {
+                if !out.contains(k) {
+                    out.push(k.clone());
+                }
+            }
+        }
         out
     }
 
@@ -361,6 +592,9 @@ impl Heap {
                             worklist.push(*c);
                         }
                     }
+                }
+                ObjectKind::TypedArray { buffer, .. } | ObjectKind::DataView { buffer, .. } => {
+                    worklist.push(*buffer);
                 }
                 ObjectKind::Function(cl) => {
                     if let Some(JsValue::Object(c)) = &cl.bound_this {

@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 /// Ignition register + accumulator bytecode instruction.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub enum Op {
     LdaUndefined,
     LdaNull,
@@ -68,8 +68,10 @@ pub enum Op {
     ArrayPush(u16),
     ArraySpread(u16),
     ObjectSpread(u16),
+    SetPrototype(u16),
     GetNamedProp { obj: u16, name: u16, ic_slot: u16 },
     SetNamedProp { obj: u16, name: u16, ic_slot: u16 },
+    DefineAccessor { obj: u16, name: u16, is_setter: bool },
     GetKeyedProp { obj: u16, key: u16 },
     SetKeyedProp { obj: u16, key: u16 },
     DeleteProp { obj: u16, key: u16 },
@@ -78,6 +80,11 @@ pub enum Op {
 
     // Functions & Closures
     CreateClosure(u16),
+    CallDirect {
+        func_const: u16,
+        first_arg: u16,
+        arg_count: u16,
+    },
     Call {
         callee: u16,
         receiver: u16,
@@ -96,12 +103,17 @@ pub enum Op {
         first_arg: u16,
         arg_count: u16,
     },
+    ConstructSpread {
+        callee: u16,
+        args_arr: u16,
+    },
     Return,
 
     // Exceptions
     PushTry { catch_pc: u32, catch_reg: u16 },
     PopTry,
     Throw,
+    Await,
 }
 
 /// Upvalue descriptor for closure capture.
@@ -119,6 +131,23 @@ pub enum ConstVal {
     Function(Rc<BytecodeChunk>),
 }
 
+/// Monomorphic Inline Cache entry for own or prototype-chain property lookups.
+#[derive(Debug, Clone, Copy)]
+pub enum IcEntry {
+    Empty,
+    Own {
+        map: crate::value::MapId,
+        slot: usize,
+    },
+    Proto {
+        recv_map: crate::value::MapId,
+        recv_proto: Option<crate::value::ObjId>,
+        holder: crate::value::ObjId,
+        holder_map: crate::value::MapId,
+        slot: usize,
+    },
+}
+
 /// Compiled Ignition bytecode chunk for a top-level script or JS function.
 #[derive(Debug, Clone)]
 pub struct BytecodeChunk {
@@ -131,15 +160,21 @@ pub struct BytecodeChunk {
     pub feedback_slots: u16,
     pub upvalues: Vec<UpvalueDesc>,
     pub is_arrow: bool,
+    pub is_async: bool,
+    pub has_closures: bool,
+    pub self_reg: Option<u16>,
+    pub arguments_reg: Option<u16>,
+    /// Persistent V8 Monomorphic Inline Cache slots (own & prototype-holder) shared across calls.
+    pub feedback: Vec<std::cell::Cell<IcEntry>>,
 }
 
 pub fn compile_program(program: &Program, filename: &str) -> Result<Rc<BytecodeChunk>, V8Error> {
-    let mut c = Compiler::new(filename.to_string(), None, false);
+    let mut c = Compiler::new(filename.to_string(), None, false, false);
     c.is_script = true;
     // Hoist top-level function declarations
     for stmt in &program.body {
-        if let Stmt::FunctionDecl { name, params, body } = stmt {
-            c.compile_func_decl(name, params, body)?;
+        if let Stmt::FunctionDecl { name, params, body, is_async } = stmt {
+            c.compile_func_decl(name, params, body, *is_async)?;
         }
     }
     let last_val = c.alloc_reg();
@@ -165,17 +200,25 @@ struct Scope {
 }
 
 struct LoopCtx {
+    label: Option<String>,
+    is_loop: bool,
     continue_target: Option<u32>,
     continue_jumps: Vec<usize>,
     break_jumps: Vec<usize>,
 }
 
-struct ParentInfo {
-    locals: Vec<HashMap<String, u16>>,
-    upvalues: Vec<(String, UpvalueDesc)>,
+#[derive(Clone)]
+struct TryCtx {
+    loop_depth: usize,
+    in_try_body: bool,
+    finally_body: Option<Vec<Stmt>>,
 }
 
-struct Compiler {
+trait UpvalueParent {
+    fn capture_for_child(&mut self, name: &str) -> Option<UpvalueDesc>;
+}
+
+struct Compiler<'p> {
     name: String,
     code: Vec<Op>,
     constants: Vec<ConstVal>,
@@ -186,14 +229,37 @@ struct Compiler {
     feedback_slots: u16,
     scopes: Vec<Scope>,
     upvalues: Vec<(String, UpvalueDesc)>,
-    parent: Option<Box<ParentInfo>>,
+    parent: Option<&'p mut dyn UpvalueParent>,
     loops: Vec<LoopCtx>,
+    try_stack: Vec<TryCtx>,
+    pending_label: Option<String>,
     is_script: bool,
     is_arrow: bool,
+    is_async: bool,
+    self_reg: Option<u16>,
+    arguments_reg: Option<u16>,
 }
 
-impl Compiler {
-    fn new(name: String, parent: Option<ParentInfo>, is_arrow: bool) -> Self {
+impl UpvalueParent for Compiler<'_> {
+    fn capture_for_child(&mut self, name: &str) -> Option<UpvalueDesc> {
+        if let Some(r) = self.resolve_local(name) {
+            return Some(UpvalueDesc {
+                is_local: true,
+                index: r,
+            });
+        }
+        if let Some(u) = self.resolve_upvalue(name) {
+            return Some(UpvalueDesc {
+                is_local: false,
+                index: u,
+            });
+        }
+        None
+    }
+}
+
+impl<'p> Compiler<'p> {
+    fn new(name: String, parent: Option<&'p mut dyn UpvalueParent>, is_arrow: bool, is_async: bool) -> Self {
         Self {
             name,
             code: Vec::new(),
@@ -207,14 +273,24 @@ impl Compiler {
                 locals: HashMap::new(),
             }],
             upvalues: Vec::new(),
-            parent: parent.map(Box::new),
+            parent,
             loops: Vec::new(),
+            try_stack: Vec::new(),
+            pending_label: None,
             is_script: false,
             is_arrow,
+            is_async,
+            self_reg: None,
+            arguments_reg: None,
         }
     }
 
     fn finish(self) -> BytecodeChunk {
+        let has_closures = self.constants.iter().any(|c| match c {
+            ConstVal::Function(f) => f.upvalues.iter().any(|uv| uv.is_local),
+            _ => false,
+        });
+        let fb_len = self.feedback_slots as usize;
         BytecodeChunk {
             name: self.name,
             code: self.code,
@@ -225,6 +301,11 @@ impl Compiler {
             feedback_slots: self.feedback_slots,
             upvalues: self.upvalues.into_iter().map(|(_, d)| d).collect(),
             is_arrow: self.is_arrow,
+            is_async: self.is_async,
+            has_closures,
+            self_reg: self.self_reg,
+            arguments_reg: self.arguments_reg,
+            feedback: (0..fb_len).map(|_| std::cell::Cell::new(IcEntry::Empty)).collect(),
         }
     }
 
@@ -318,11 +399,19 @@ impl Compiler {
         r
     }
 
-    fn resolve_local(&self, name: &str) -> Option<u16> {
+    fn resolve_local(&mut self, name: &str) -> Option<u16> {
         for scope in self.scopes.iter().rev() {
             if let Some(&r) = scope.locals.get(name) {
                 return Some(r);
             }
+        }
+        if name == "arguments" && !self.is_arrow && !self.is_script {
+            if let Some(r) = self.arguments_reg {
+                return Some(r);
+            }
+            let r = self.alloc_reg();
+            self.arguments_reg = Some(r);
+            return Some(r);
         }
         None
     }
@@ -333,41 +422,10 @@ impl Compiler {
                 return Some(i as u16);
             }
         }
-        let parent = self.parent.as_ref()?;
-        for scope in parent.locals.iter().rev() {
-            if let Some(&r) = scope.get(name) {
-                let idx = self.upvalues.len() as u16;
-                self.upvalues.push((
-                    name.to_string(),
-                    UpvalueDesc {
-                        is_local: true,
-                        index: r,
-                    },
-                ));
-                return Some(idx);
-            }
-        }
-        for (i, (n, _)) in parent.upvalues.iter().enumerate() {
-            if n == name {
-                let idx = self.upvalues.len() as u16;
-                self.upvalues.push((
-                    name.to_string(),
-                    UpvalueDesc {
-                        is_local: false,
-                        index: i as u16,
-                    },
-                ));
-                return Some(idx);
-            }
-        }
-        None
-    }
-
-    fn snapshot_for_child(&self) -> ParentInfo {
-        ParentInfo {
-            locals: self.scopes.iter().map(|s| s.locals.clone()).collect(),
-            upvalues: self.upvalues.clone(),
-        }
+        let desc = self.parent.as_deref_mut()?.capture_for_child(name)?;
+        let idx = self.upvalues.len() as u16;
+        self.upvalues.push((name.to_string(), desc));
+        Some(idx)
     }
 
     fn emit_load_var(&mut self, name: &str) {
@@ -429,28 +487,53 @@ impl Compiler {
         params: &[Param],
         body: &[Stmt],
         is_arrow: bool,
+        is_async: bool,
     ) -> Result<Rc<BytecodeChunk>, V8Error> {
-        let mut child = Compiler::new(name.to_string(), Some(self.snapshot_for_child()), is_arrow);
+        self.compile_func_chunk_named(name, None, params, body, is_arrow, is_async)
+    }
+
+    fn compile_func_chunk_named(
+        &mut self,
+        name: &str,
+        self_bind: Option<&str>,
+        params: &[Param],
+        body: &[Stmt],
+        is_arrow: bool,
+        is_async: bool,
+    ) -> Result<Rc<BytecodeChunk>, V8Error> {
+        let mut child = Compiler::new(name.to_string(), Some(self), is_arrow, is_async);
         child.param_count = params.len() as u16;
         child.has_rest_param = params.last().map(|p| p.rest).unwrap_or(false);
-        for p in params {
-            let r = child.define_local(&p.name);
+        // First reserve parameter registers 0..params.len() contiguously so `make_frame`
+        // maps `args[i] -> regs[i]` even when earlier default expressions allocate temps!
+        let param_regs: Vec<u16> = params.iter().map(|p| child.define_local(&p.name)).collect();
+        for (p, &r) in params.iter().zip(param_regs.iter()) {
             if let Some(def) = &p.default {
+                let tmp = child.alloc_reg();
+                child.emit(Op::LdaUndefined);
+                child.emit(Op::Star(tmp));
                 child.emit(Op::Ldar(r));
-                let j = child.emit(Op::JumpIfNotNullish(0));
+                child.emit(Op::StrictEq(tmp));
+                let j = child.emit(Op::JumpIfFalse(0));
                 child.compile_expr(def)?;
                 child.emit(Op::Star(r));
                 let end = child.code.len() as u32;
                 child.patch_jump(j, end);
             }
         }
-        // Pre-allocate local slots for all hoisted `function` & `var` declarations so nested
-        // closures capture sibling functions and `var` bindings regardless of declaration order.
-        child.predeclare_hoisted_vars(body);
+        if let Some(sn) = self_bind {
+            if child.resolve_local(sn).is_none() {
+                let r = child.define_local(sn);
+                child.self_reg = Some(r);
+            }
+        }
+        // Pre-allocate local slots for all hoisted `function` & `var` declarations AND top-level
+        // `let`/`const` bindings in this function body so hoisted functions capture them as upvalues.
+        child.predeclare_hoisted_vars(body, true);
         // Hoist nested function declarations
         for s in body {
-            if let Stmt::FunctionDecl { name, params, body } = s {
-                child.compile_func_decl(name, params, body)?;
+            if let Stmt::FunctionDecl { name, params, body, is_async } = s {
+                child.compile_func_decl(name, params, body, *is_async)?;
             }
         }
         for s in body {
@@ -463,53 +546,67 @@ impl Compiler {
         Ok(Rc::new(child.finish()))
     }
 
-    fn predeclare_hoisted_vars(&mut self, stmts: &[Stmt]) {
+    fn predeclare_pattern(&mut self, pat: &Pattern) {
+        match pat {
+            Pattern::Ident(n) => {
+                self.define_var_local(n);
+            }
+            Pattern::Array(items) => {
+                for p in items.iter().flatten() {
+                    self.predeclare_pattern(p);
+                }
+            }
+            Pattern::Object(pairs) => {
+                for (_, p) in pairs {
+                    self.predeclare_pattern(p);
+                }
+            }
+            Pattern::Rest(inner) | Pattern::Default(inner, _) => {
+                self.predeclare_pattern(inner);
+            }
+        }
+    }
+
+    fn predeclare_hoisted_vars(&mut self, stmts: &[Stmt], include_lexical: bool) {
         for s in stmts {
             match s {
                 Stmt::FunctionDecl { name, .. } => {
                     self.define_var_local(name);
                 }
-                Stmt::VarDecl {
-                    kind: VarKind::Var,
-                    decls,
-                } => {
-                    for (pat, _) in decls {
-                        match pat {
-                            Pattern::Ident(n) => {
-                                self.define_var_local(n);
-                            }
-                            Pattern::Array(items) => {
-                                for n in items.iter().flatten() {
-                                    self.define_var_local(n);
-                                }
-                            }
-                            Pattern::Object(pairs) => {
-                                for (_, n) in pairs {
-                                    self.define_var_local(n);
-                                }
-                            }
+                Stmt::ClassDecl { name, .. } => {
+                    if include_lexical {
+                        self.define_var_local(name);
+                    }
+                }
+                Stmt::VarDecl { kind, decls } => {
+                    if matches!(kind, VarKind::Var) || include_lexical {
+                        for (pat, _) in decls {
+                            self.predeclare_pattern(pat);
                         }
                     }
                 }
-                Stmt::Block(inner) => self.predeclare_hoisted_vars(inner),
+                Stmt::Block(inner) => self.predeclare_hoisted_vars(inner, false),
+                Stmt::Labeled { body, .. } => {
+                    self.predeclare_hoisted_vars(std::slice::from_ref(body.as_ref()), false);
+                }
                 Stmt::If {
                     then_branch,
                     else_branch,
                     ..
                 } => {
-                    self.predeclare_hoisted_vars(std::slice::from_ref(then_branch.as_ref()));
+                    self.predeclare_hoisted_vars(std::slice::from_ref(then_branch.as_ref()), false);
                     if let Some(eb) = else_branch {
-                        self.predeclare_hoisted_vars(std::slice::from_ref(eb.as_ref()));
+                        self.predeclare_hoisted_vars(std::slice::from_ref(eb.as_ref()), false);
                     }
                 }
                 Stmt::While { body, .. } | Stmt::DoWhile { body, .. } => {
-                    self.predeclare_hoisted_vars(std::slice::from_ref(body.as_ref()));
+                    self.predeclare_hoisted_vars(std::slice::from_ref(body.as_ref()), false);
                 }
                 Stmt::For { init, body, .. } => {
                     if let Some(i) = init {
-                        self.predeclare_hoisted_vars(std::slice::from_ref(i.as_ref()));
+                        self.predeclare_hoisted_vars(std::slice::from_ref(i.as_ref()), false);
                     }
-                    self.predeclare_hoisted_vars(std::slice::from_ref(body.as_ref()));
+                    self.predeclare_hoisted_vars(std::slice::from_ref(body.as_ref()), false);
                 }
                 Stmt::Try {
                     body,
@@ -517,15 +614,105 @@ impl Compiler {
                     finally_body,
                     ..
                 } => {
-                    self.predeclare_hoisted_vars(body);
+                    self.predeclare_hoisted_vars(body, false);
                     if let Some(cb) = catch_body {
-                        self.predeclare_hoisted_vars(cb);
+                        self.predeclare_hoisted_vars(cb, false);
                     }
                     if let Some(fb) = finally_body {
-                        self.predeclare_hoisted_vars(fb);
+                        self.predeclare_hoisted_vars(fb, false);
                     }
                 }
                 _ => {}
+            }
+        }
+    }
+
+    fn emit_unwind_try(&mut self, min_loop_depth: usize) -> Result<(), V8Error> {
+        let mut to_unwind = Vec::new();
+        for ctx in self.try_stack.iter().rev() {
+            if ctx.loop_depth >= min_loop_depth {
+                to_unwind.push(ctx.clone());
+            } else {
+                break;
+            }
+        }
+        if to_unwind.is_empty() {
+            return Ok(());
+        }
+        let saved_stack = self.try_stack.clone();
+        let mut remaining = self.try_stack.len();
+        for ctx in to_unwind {
+            remaining = remaining.saturating_sub(1);
+            if ctx.in_try_body {
+                self.emit(Op::PopTry);
+            }
+            if let Some(fb) = ctx.finally_body {
+                self.try_stack.truncate(remaining);
+                self.push_scope();
+                for s in &fb {
+                    self.compile_stmt(s)?;
+                }
+                self.pop_scope();
+            }
+        }
+        self.try_stack = saved_stack;
+        Ok(())
+    }
+
+    fn compile_pattern_bind(&mut self, pat: &Pattern, is_var: bool) -> Result<(), V8Error> {
+        match pat {
+            Pattern::Ident(name) => {
+                self.emit_bind_var_kind(name, is_var);
+                Ok(())
+            }
+            Pattern::Rest(inner) => self.compile_pattern_bind(inner, is_var),
+            Pattern::Default(inner, def_expr) => {
+                let val_reg = self.alloc_reg();
+                self.emit(Op::Star(val_reg));
+                let j_ok = self.emit(Op::JumpIfNotNullish(0));
+                self.compile_expr(def_expr)?;
+                self.emit(Op::Star(val_reg));
+                let end_pc = self.code.len() as u32;
+                self.patch_jump(j_ok, end_pc);
+                self.emit(Op::Ldar(val_reg));
+                self.compile_pattern_bind(inner, is_var)
+            }
+            Pattern::Array(items) => {
+                let arr_reg = self.alloc_reg();
+                self.emit(Op::Star(arr_reg));
+                let idx_reg = self.alloc_reg();
+                for (i, slot) in items.iter().enumerate() {
+                    if let Some(sub) = slot {
+                        self.emit(Op::LdaSmi(i as i32));
+                        self.emit(Op::Star(idx_reg));
+                        self.emit(Op::GetKeyedProp {
+                            obj: arr_reg,
+                            key: idx_reg,
+                        });
+                        self.compile_pattern_bind(sub, is_var)?;
+                    }
+                }
+                Ok(())
+            }
+            Pattern::Object(pairs) => {
+                let obj_reg = self.alloc_reg();
+                self.emit(Op::Star(obj_reg));
+                for (key, sub) in pairs {
+                    if matches!(sub, Pattern::Rest(_)) {
+                        self.emit(Op::Ldar(obj_reg));
+                        self.compile_pattern_bind(sub, is_var)?;
+                    } else {
+                        let name_c = self.add_str_const(key);
+                        let ic = self.alloc_ic();
+                        self.emit(Op::GetNamedProp {
+                            obj: obj_reg,
+                            name: name_c,
+                            ic_slot: ic,
+                        });
+                        self.compile_pattern_bind(sub, is_var)?;
+                    }
+                }
+                Ok(())
             }
         }
     }
@@ -535,8 +722,9 @@ impl Compiler {
         name: &str,
         params: &[Param],
         body: &[Stmt],
+        is_async: bool,
     ) -> Result<(), V8Error> {
-        let chunk = self.compile_func_chunk(name, params, body, false)?;
+        let chunk = self.compile_func_chunk(name, params, body, false, is_async)?;
         let cidx = self.add_fn_const(chunk);
         self.emit(Op::CreateClosure(cidx));
         self.emit_bind_var(name);
@@ -562,39 +750,7 @@ impl Compiler {
                     } else {
                         self.emit(Op::LdaUndefined);
                     }
-                    match pat {
-                        Pattern::Ident(name) => self.emit_bind_var_kind(name, is_var),
-                        Pattern::Array(names) => {
-                            let arr_reg = self.alloc_reg();
-                            self.emit(Op::Star(arr_reg));
-                            let idx_reg = self.alloc_reg();
-                            for (i, slot) in names.iter().enumerate() {
-                                if let Some(n) = slot {
-                                    self.emit(Op::LdaSmi(i as i32));
-                                    self.emit(Op::Star(idx_reg));
-                                    self.emit(Op::GetKeyedProp {
-                                        obj: arr_reg,
-                                        key: idx_reg,
-                                    });
-                                    self.emit_bind_var_kind(n, is_var);
-                                }
-                            }
-                        }
-                        Pattern::Object(pairs) => {
-                            let obj_reg = self.alloc_reg();
-                            self.emit(Op::Star(obj_reg));
-                            for (key, local) in pairs {
-                                let name_c = self.add_str_const(key);
-                                let ic = self.alloc_ic();
-                                self.emit(Op::GetNamedProp {
-                                    obj: obj_reg,
-                                    name: name_c,
-                                    ic_slot: ic,
-                                });
-                                self.emit_bind_var_kind(local, is_var);
-                            }
-                        }
-                    }
+                    self.compile_pattern_bind(pat, is_var)?;
                 }
                 Ok(())
             }
@@ -621,8 +777,11 @@ impl Compiler {
                 Ok(())
             }
             Stmt::While { cond, body } => {
+                let lbl = self.pending_label.take();
                 let start_pc = self.code.len() as u32;
                 self.loops.push(LoopCtx {
+                    label: lbl,
+                    is_loop: true,
                     continue_target: Some(start_pc),
                     continue_jumps: Vec::new(),
                     break_jumps: Vec::new(),
@@ -640,8 +799,11 @@ impl Compiler {
                 Ok(())
             }
             Stmt::DoWhile { body, cond } => {
+                let lbl = self.pending_label.take();
                 let start_pc = self.code.len() as u32;
                 self.loops.push(LoopCtx {
+                    label: lbl,
+                    is_loop: true,
                     continue_target: None,
                     continue_jumps: Vec::new(),
                     break_jumps: Vec::new(),
@@ -666,12 +828,15 @@ impl Compiler {
                 update,
                 body,
             } => {
+                let lbl = self.pending_label.take();
                 self.push_scope();
                 if let Some(i) = init {
                     self.compile_stmt(i)?;
                 }
                 let cond_pc = self.code.len() as u32;
                 self.loops.push(LoopCtx {
+                    label: lbl,
+                    is_loop: true,
                     continue_target: None,
                     continue_jumps: Vec::new(),
                     break_jumps: Vec::new(),
@@ -729,7 +894,10 @@ impl Compiler {
                 self.emit(Op::Star(len_reg));
 
                 let cond_pc = self.code.len() as u32;
+                let lbl = self.pending_label.take();
                 self.loops.push(LoopCtx {
+                    label: lbl,
+                    is_loop: true,
                     continue_target: None,
                     continue_jumps: Vec::new(),
                     break_jumps: Vec::new(),
@@ -742,8 +910,7 @@ impl Compiler {
                     obj: arr_reg,
                     key: idx_reg,
                 });
-                let bind_reg = self.define_local(binding);
-                self.emit(Op::Star(bind_reg));
+                self.compile_pattern_bind(binding, false)?;
                 self.compile_stmt(body)?;
 
                 let upd_pc = self.code.len() as u32;
@@ -771,7 +938,10 @@ impl Compiler {
                 self.compile_expr(discriminant)?;
                 let disc_reg = self.alloc_reg();
                 self.emit(Op::Star(disc_reg));
+                let lbl = self.pending_label.take();
                 self.loops.push(LoopCtx {
+                    label: lbl,
+                    is_loop: false,
                     continue_target: None,
                     continue_jumps: Vec::new(),
                     break_jumps: Vec::new(),
@@ -810,20 +980,69 @@ impl Compiler {
                 }
                 Ok(())
             }
-            Stmt::Break => {
-                let j = self.emit(Op::Jump(0));
-                if let Some(lctx) = self.loops.last_mut() {
-                    lctx.break_jumps.push(j);
+            Stmt::Labeled { label, body } => {
+                let is_loop_body = matches!(
+                    body.as_ref(),
+                    Stmt::While { .. }
+                        | Stmt::DoWhile { .. }
+                        | Stmt::For { .. }
+                        | Stmt::ForOf { .. }
+                        | Stmt::Switch { .. }
+                );
+                if is_loop_body {
+                    self.pending_label = Some(label.clone());
+                    self.compile_stmt(body)?;
+                    self.pending_label = None;
+                } else {
+                    self.loops.push(LoopCtx {
+                        label: Some(label.clone()),
+                        is_loop: false,
+                        continue_target: None,
+                        continue_jumps: Vec::new(),
+                        break_jumps: Vec::new(),
+                    });
+                    self.compile_stmt(body)?;
+                    let end_pc = self.code.len() as u32;
+                    let lctx = self.loops.pop().unwrap();
+                    for bj in lctx.break_jumps {
+                        self.patch_jump(bj, end_pc);
+                    }
                 }
                 Ok(())
             }
-            Stmt::Continue => {
-                let target = self.loops.last().and_then(|l| l.continue_target);
-                if let Some(t) = target {
-                    self.emit(Op::Jump(t));
-                } else if !self.loops.is_empty() {
+            Stmt::Break(target_lbl) => {
+                let idx = if let Some(lbl) = target_lbl {
+                    self.loops
+                        .iter()
+                        .rposition(|l| l.label.as_deref() == Some(lbl.as_str()))
+                } else {
+                    self.loops
+                        .iter()
+                        .rposition(|l| l.is_loop || l.label.is_none())
+                };
+                if let Some(i) = idx {
+                    self.emit_unwind_try(i + 1)?;
                     let j = self.emit(Op::Jump(0));
-                    self.loops.last_mut().unwrap().continue_jumps.push(j);
+                    self.loops[i].break_jumps.push(j);
+                }
+                Ok(())
+            }
+            Stmt::Continue(target_lbl) => {
+                let idx = if let Some(lbl) = target_lbl {
+                    self.loops
+                        .iter()
+                        .rposition(|l| l.is_loop && l.label.as_deref() == Some(lbl.as_str()))
+                } else {
+                    self.loops.iter().rposition(|l| l.is_loop)
+                };
+                if let Some(i) = idx {
+                    self.emit_unwind_try(i + 1)?;
+                    if let Some(t) = self.loops[i].continue_target {
+                        self.emit(Op::Jump(t));
+                    } else {
+                        let j = self.emit(Op::Jump(0));
+                        self.loops[i].continue_jumps.push(j);
+                    }
                 }
                 Ok(())
             }
@@ -832,6 +1051,12 @@ impl Compiler {
                     self.compile_expr(expr)?;
                 } else {
                     self.emit(Op::LdaUndefined);
+                }
+                if !self.try_stack.is_empty() {
+                    let ret_reg = self.alloc_reg();
+                    self.emit(Op::Star(ret_reg));
+                    self.emit_unwind_try(0)?;
+                    self.emit(Op::Ldar(ret_reg));
                 }
                 self.emit(Op::Return);
                 Ok(())
@@ -847,10 +1072,16 @@ impl Compiler {
                 catch_body,
                 finally_body,
             } => {
+                let loop_depth = self.loops.len();
                 let catch_reg = self.alloc_reg();
                 let push_idx = self.emit(Op::PushTry {
                     catch_pc: 0,
                     catch_reg,
+                });
+                self.try_stack.push(TryCtx {
+                    loop_depth,
+                    in_try_body: true,
+                    finally_body: finally_body.clone(),
                 });
                 self.push_scope();
                 for s in body {
@@ -863,90 +1094,251 @@ impl Compiler {
                 let catch_pc = self.code.len() as u32;
                 self.patch_jump(push_idx, catch_pc);
                 if let Some(cb) = catch_body {
-                    self.push_scope();
-                    if let Some(cp) = catch_param {
-                        let r = self.define_local(cp);
-                        self.emit(Op::Ldar(catch_reg));
-                        self.emit(Op::Star(r));
+                    if let Some(fb) = finally_body {
+                        // Wrap catch body so exceptions thrown inside catch still run finally and rethrow
+                        let catch_err_reg = self.alloc_reg();
+                        let catch_push = self.emit(Op::PushTry {
+                            catch_pc: 0,
+                            catch_reg: catch_err_reg,
+                        });
+                        if let Some(top) = self.try_stack.last_mut() {
+                            top.in_try_body = true;
+                        }
+                        self.push_scope();
+                        if let Some(cp) = catch_param {
+                            self.emit(Op::Ldar(catch_reg));
+                            self.compile_pattern_bind(cp, false)?;
+                        }
+                        for s in cb {
+                            self.compile_stmt(s)?;
+                        }
+                        self.pop_scope();
+                        self.emit(Op::PopTry);
+                        let j_catch_ok = self.emit(Op::Jump(0));
+
+                        let catch_err_pc = self.code.len() as u32;
+                        self.patch_jump(catch_push, catch_err_pc);
+                        let saved = self.try_stack.pop();
+                        self.push_scope();
+                        for s in fb {
+                            self.compile_stmt(s)?;
+                        }
+                        self.pop_scope();
+                        self.emit(Op::Ldar(catch_err_reg));
+                        self.emit(Op::Throw);
+
+                        let after_pc = self.code.len() as u32;
+                        self.patch_jump(j_after_catch, after_pc);
+                        self.patch_jump(j_catch_ok, after_pc);
+                        let _ = saved;
+                        self.push_scope();
+                        for s in fb {
+                            self.compile_stmt(s)?;
+                        }
+                        self.pop_scope();
+                    } else {
+                        self.try_stack.pop();
+                        self.push_scope();
+                        if let Some(cp) = catch_param {
+                            self.emit(Op::Ldar(catch_reg));
+                            self.compile_pattern_bind(cp, false)?;
+                        }
+                        for s in cb {
+                            self.compile_stmt(s)?;
+                        }
+                        self.pop_scope();
+                        let after_pc = self.code.len() as u32;
+                        self.patch_jump(j_after_catch, after_pc);
                     }
-                    for s in cb {
-                        self.compile_stmt(s)?;
-                    }
-                    self.pop_scope();
-                }
-                let after_pc = self.code.len() as u32;
-                self.patch_jump(j_after_catch, after_pc);
-                if let Some(fb) = finally_body {
+                } else if let Some(fb) = finally_body {
+                    // try { ... } finally { ... } with no catch: run finally then rethrow on exception!
+                    self.try_stack.pop();
                     self.push_scope();
                     for s in fb {
                         self.compile_stmt(s)?;
                     }
                     self.pop_scope();
+                    self.emit(Op::Ldar(catch_reg));
+                    self.emit(Op::Throw);
+
+                    let after_pc = self.code.len() as u32;
+                    self.patch_jump(j_after_catch, after_pc);
+                    self.push_scope();
+                    for s in fb {
+                        self.compile_stmt(s)?;
+                    }
+                    self.pop_scope();
+                } else {
+                    self.try_stack.pop();
+                    let after_pc = self.code.len() as u32;
+                    self.patch_jump(j_after_catch, after_pc);
                 }
                 Ok(())
             }
-            Stmt::FunctionDecl { name, params, body } => {
-                self.compile_func_decl(name, params, body)
+            Stmt::FunctionDecl { name, params, body, is_async } => {
+                self.compile_func_decl(name, params, body, *is_async)
             }
             Stmt::ClassDecl {
                 name,
                 super_class,
                 constructor,
                 methods,
+                static_fields,
+                static_blocks,
             } => {
-                // Compile constructor function
-                let (cparams, cbody) = constructor.clone().unwrap_or_default();
-                let ctor_chunk = self.compile_func_chunk(name, &cparams, &cbody, false)?;
-                let cidx = self.add_fn_const(ctor_chunk);
-                self.emit(Op::CreateClosure(cidx));
-                let ctor_reg = self.alloc_reg();
-                self.emit(Op::Star(ctor_reg));
-
-                // Create prototype object & attach to ctor.prototype
-                self.emit(Op::CreateEmptyObject);
-                let proto_reg = self.alloc_reg();
-                self.emit(Op::Star(proto_reg));
-                if let Some(sup) = super_class {
-                    // Inherit static / prototype methods from super_class.prototype if present
-                    self.emit_load_var(sup);
-                    let sup_reg = self.alloc_reg();
-                    self.emit(Op::Star(sup_reg));
-                    let p_c = self.add_str_const("prototype");
-                    let ic = self.alloc_ic();
-                    self.emit(Op::GetNamedProp {
-                        obj: sup_reg,
-                        name: p_c,
-                        ic_slot: ic,
-                    });
-                    self.emit(Op::ObjectSpread(proto_reg));
-                }
-                for (mname, mparams, mbody, is_static) in methods {
-                    let mchunk = self.compile_func_chunk(mname, mparams, mbody, false)?;
-                    let midx = self.add_fn_const(mchunk);
-                    self.emit(Op::CreateClosure(midx));
-                    let m_c = self.add_str_const(mname);
-                    let ic = self.alloc_ic();
-                    let target = if *is_static { ctor_reg } else { proto_reg };
-                    self.emit(Op::SetNamedProp {
-                        obj: target,
-                        name: m_c,
-                        ic_slot: ic,
-                    });
-                }
-                self.emit(Op::Ldar(proto_reg));
-                let proto_c = self.add_str_const("prototype");
-                let ic = self.alloc_ic();
-                self.emit(Op::SetNamedProp {
-                    obj: ctor_reg,
-                    name: proto_c,
-                    ic_slot: ic,
-                });
-
-                self.emit(Op::Ldar(ctor_reg));
+                self.compile_class_value(name, super_class.as_deref(), constructor, methods, static_fields, static_blocks)?;
                 self.emit_bind_var(name);
                 Ok(())
             }
         }
+    }
+
+    fn compile_class_value(
+        &mut self,
+        name: &str,
+        super_class: Option<&Expr>,
+        constructor: &Option<(Vec<Param>, Vec<Stmt>)>,
+        methods: &[(String, Vec<Param>, Vec<Stmt>, bool)],
+        static_fields: &[(String, Expr)],
+        static_blocks: &[Vec<Stmt>],
+    ) -> Result<(), V8Error> {
+        self.push_scope();
+        let sup_reg_opt = if let Some(sup_expr) = super_class {
+            self.compile_expr(sup_expr)?;
+            let sr = self.define_local("__hc_super");
+            self.emit(Op::Star(sr));
+            Some(sr)
+        } else {
+            None
+        };
+        // ES2022 ClassDefinitionEvaluation: create inner class-name binding visible to
+        // constructor, methods, static fields, and `static { ... }` blocks.
+        let class_binding_reg = if !name.is_empty() && name != "<class>" {
+            Some(self.define_local(name))
+        } else {
+            None
+        };
+
+        let (cparams, cbody) = match constructor {
+            Some(c) => c.clone(),
+            None if sup_reg_opt.is_some() => (
+                vec![Param {
+                    name: "__hc_sargs".into(),
+                    default: None,
+                    rest: true,
+                }],
+                vec![Stmt::Expr(Expr::Call {
+                    callee: Box::new(Expr::Super),
+                    args: vec![CallArg::Spread(Expr::Ident("__hc_sargs".into()))],
+                    optional: false,
+                })],
+            ),
+            None => (Vec::new(), Vec::new()),
+        };
+        let ctor_chunk = self.compile_func_chunk(name, &cparams, &cbody, false, false)?;
+        let cidx = self.add_fn_const(ctor_chunk);
+        self.emit(Op::CreateClosure(cidx));
+        let ctor_reg = self.alloc_reg();
+        self.emit(Op::Star(ctor_reg));
+        if let Some(cbr) = class_binding_reg {
+            self.emit(Op::Ldar(ctor_reg));
+            self.emit(Op::Star(cbr));
+        }
+
+        self.emit(Op::CreateEmptyObject);
+        let proto_reg = self.alloc_reg();
+        self.emit(Op::Star(proto_reg));
+        if let Some(sup_reg) = sup_reg_opt {
+            let p_c = self.add_str_const("prototype");
+            let ic = self.alloc_ic();
+            self.emit(Op::GetNamedProp {
+                obj: sup_reg,
+                name: p_c,
+                ic_slot: ic,
+            });
+            self.emit(Op::SetPrototype(proto_reg));
+            self.emit(Op::Ldar(sup_reg));
+            self.emit(Op::SetPrototype(ctor_reg));
+            let sc = self.add_str_const("__super");
+            let ic_s = self.alloc_ic();
+            self.emit(Op::SetNamedProp {
+                obj: ctor_reg,
+                name: sc,
+                ic_slot: ic_s,
+            });
+        }
+        for (mname, mparams, mbody, is_static) in methods {
+            let mchunk = self.compile_func_chunk(mname, mparams, mbody, false, false)?;
+            let midx = self.add_fn_const(mchunk);
+            self.emit(Op::CreateClosure(midx));
+            let target = if *is_static { ctor_reg } else { proto_reg };
+            if let Some(prop) = mname.strip_prefix("__acc_get_") {
+                let m_c = self.add_str_const(prop);
+                self.emit(Op::DefineAccessor {
+                    obj: target,
+                    name: m_c,
+                    is_setter: false,
+                });
+            } else if let Some(prop) = mname.strip_prefix("__acc_set_") {
+                let m_c = self.add_str_const(prop);
+                self.emit(Op::DefineAccessor {
+                    obj: target,
+                    name: m_c,
+                    is_setter: true,
+                });
+            } else {
+                let m_c = self.add_str_const(mname);
+                let ic = self.alloc_ic();
+                self.emit(Op::SetNamedProp {
+                    obj: target,
+                    name: m_c,
+                    ic_slot: ic,
+                });
+            }
+        }
+        self.emit(Op::Ldar(ctor_reg));
+        let ctor_c = self.add_str_const("constructor");
+        let ic_c = self.alloc_ic();
+        self.emit(Op::SetNamedProp {
+            obj: proto_reg,
+            name: ctor_c,
+            ic_slot: ic_c,
+        });
+        self.emit(Op::Ldar(proto_reg));
+        let proto_c = self.add_str_const("prototype");
+        let ic = self.alloc_ic();
+        self.emit(Op::SetNamedProp {
+            obj: ctor_reg,
+            name: proto_c,
+            ic_slot: ic,
+        });
+        for (fname, fexpr) in static_fields {
+            self.compile_expr(fexpr)?;
+            let fc = self.add_str_const(fname);
+            let ic_f = self.alloc_ic();
+            self.emit(Op::SetNamedProp {
+                obj: ctor_reg,
+                name: fc,
+                ic_slot: ic_f,
+            });
+        }
+        for block in static_blocks {
+            let bchunk = self.compile_func_chunk("<static>", &[], block, false, false)?;
+            let bidx = self.add_fn_const(bchunk);
+            self.emit(Op::CreateClosure(bidx));
+            let breg = self.alloc_reg();
+            self.emit(Op::Star(breg));
+            self.emit(Op::Call {
+                callee: breg,
+                receiver: ctor_reg,
+                first_arg: 0,
+                arg_count: 0,
+                method_name: None,
+            });
+        }
+        self.pop_scope();
+        self.emit(Op::Ldar(ctor_reg));
+        Ok(())
     }
 
     fn compile_expr(&mut self, expr: &Expr) -> Result<(), V8Error> {
@@ -994,6 +1386,38 @@ impl Compiler {
             }
             Expr::This => {
                 self.emit(Op::LdaThis);
+                Ok(())
+            }
+            Expr::Super => {
+                self.emit_load_var("__hc_super");
+                Ok(())
+            }
+            Expr::Class {
+                name,
+                super_class,
+                constructor,
+                methods,
+                static_fields,
+                static_blocks,
+            } => self.compile_class_value(
+                name.as_deref().unwrap_or("<class>"),
+                super_class.as_deref(),
+                constructor,
+                methods,
+                static_fields,
+                static_blocks,
+            ),
+            Expr::Yield(inner) => {
+                if let Some(e) = inner {
+                    self.compile_expr(e)?;
+                } else {
+                    self.emit(Op::LdaUndefined);
+                }
+                Ok(())
+            }
+            Expr::Await(inner) => {
+                self.compile_expr(inner)?;
+                self.emit(Op::Await);
                 Ok(())
             }
             Expr::Ident(name) => {
@@ -1085,6 +1509,15 @@ impl Compiler {
                                 key: key_reg,
                             });
                         }
+                        ObjectProp::Accessor { key, func, is_setter } => {
+                            self.compile_expr(func)?;
+                            let nc = self.add_str_const(key);
+                            self.emit(Op::DefineAccessor {
+                                obj: obj_reg,
+                                name: nc,
+                                is_setter: *is_setter,
+                            });
+                        }
                         ObjectProp::Spread(e) => {
                             self.compile_expr(e)?;
                             self.emit(Op::ObjectSpread(obj_reg));
@@ -1099,9 +1532,17 @@ impl Compiler {
                 params,
                 body,
                 is_arrow,
+                is_async,
             } => {
                 let fn_name = name.as_deref().unwrap_or("<anonymous>");
-                let chunk = self.compile_func_chunk(fn_name, params, body, *is_arrow)?;
+                let chunk = self.compile_func_chunk_named(
+                    fn_name,
+                    name.as_deref(),
+                    params,
+                    body,
+                    *is_arrow,
+                    *is_async,
+                )?;
                 let cidx = self.add_fn_const(chunk);
                 self.emit(Op::CreateClosure(cidx));
                 Ok(())
@@ -1380,10 +1821,74 @@ impl Compiler {
                 args,
                 optional,
             } => {
+                // Fast zero-allocation direct IIFE call (e.g. Three.js `tJ` & `HDRLoader` pixel loops!)
+                if !optional && !args.iter().any(|a| matches!(a, CallArg::Spread(_))) {
+                    if let Expr::Function {
+                        name: None,
+                        params,
+                        body,
+                        is_arrow: false,
+                        is_async: false,
+                    } = callee.as_ref()
+                    {
+                        let chunk = self.compile_func_chunk("<iife>", params, body, false, false)?;
+                        let cidx = self.add_fn_const(chunk);
+                        let arg_count = args.len() as u16;
+                        let first_arg = self.alloc_regs(arg_count);
+                        for (i, a) in args.iter().enumerate() {
+                            if let CallArg::Expr(e) = a {
+                                self.compile_expr(e)?;
+                                self.emit(Op::Star(first_arg + i as u16));
+                            }
+                        }
+                        self.emit(Op::CallDirect {
+                            func_const: cidx,
+                            first_arg,
+                            arg_count,
+                        });
+                        return Ok(());
+                    }
+                }
                 let recv_reg = self.alloc_reg();
                 let callee_reg = self.alloc_reg();
                 let mut method_name: Option<u16> = None;
                 match callee.as_ref() {
+                    Expr::Super => {
+                        self.emit(Op::LdaThis);
+                        self.emit(Op::Star(recv_reg));
+                        self.emit_load_var("__hc_super");
+                        self.emit(Op::Star(callee_reg));
+                    }
+                    Expr::Member {
+                        object,
+                        property,
+                        optional: mem_opt,
+                    } if matches!(object.as_ref(), Expr::Super) => {
+                        let _ = mem_opt;
+                        self.emit(Op::LdaThis);
+                        self.emit(Op::Star(recv_reg));
+                        self.emit_load_var("__hc_super");
+                        let sreg = self.alloc_reg();
+                        self.emit(Op::Star(sreg));
+                        let proto_c = self.add_str_const("prototype");
+                        let ic_p = self.alloc_ic();
+                        self.emit(Op::GetNamedProp {
+                            obj: sreg,
+                            name: proto_c,
+                            ic_slot: ic_p,
+                        });
+                        let preg = self.alloc_reg();
+                        self.emit(Op::Star(preg));
+                        let nc = self.add_str_const(property);
+                        method_name = Some(nc);
+                        let ic = self.alloc_ic();
+                        self.emit(Op::GetNamedProp {
+                            obj: preg,
+                            name: nc,
+                            ic_slot: ic,
+                        });
+                        self.emit(Op::Star(callee_reg));
+                    }
                     Expr::Member {
                         object,
                         property,
@@ -1459,20 +1964,41 @@ impl Compiler {
                 let callee_reg = self.alloc_reg();
                 self.compile_expr(callee)?;
                 self.emit(Op::Star(callee_reg));
-                let first_arg = self.alloc_regs(args.len() as u16);
-                for (i, a) in args.iter().enumerate() {
-                    match a {
-                        CallArg::Expr(e) | CallArg::Spread(e) => {
+                let has_spread = args.iter().any(|a| matches!(a, CallArg::Spread(_)));
+                if !has_spread {
+                    let first_arg = self.alloc_regs(args.len() as u16);
+                    for (i, a) in args.iter().enumerate() {
+                        if let CallArg::Expr(e) = a {
                             self.compile_expr(e)?;
                             self.emit(Op::Star(first_arg + i as u16));
                         }
                     }
+                    self.emit(Op::Construct {
+                        callee: callee_reg,
+                        first_arg,
+                        arg_count: args.len() as u16,
+                    });
+                } else {
+                    let arr_reg = self.alloc_reg();
+                    self.emit(Op::CreateArray(0, 0));
+                    self.emit(Op::Star(arr_reg));
+                    for a in args {
+                        match a {
+                            CallArg::Expr(e) => {
+                                self.compile_expr(e)?;
+                                self.emit(Op::ArrayPush(arr_reg));
+                            }
+                            CallArg::Spread(e) => {
+                                self.compile_expr(e)?;
+                                self.emit(Op::ArraySpread(arr_reg));
+                            }
+                        }
+                    }
+                    self.emit(Op::ConstructSpread {
+                        callee: callee_reg,
+                        args_arr: arr_reg,
+                    });
                 }
-                self.emit(Op::Construct {
-                    callee: callee_reg,
-                    first_arg,
-                    arg_count: args.len() as u16,
-                });
                 Ok(())
             }
             Expr::Sequence(items) => {
@@ -1537,21 +2063,18 @@ impl Compiler {
         self.compile_expr(rhs)?;
         match op {
             AssignOp::Assign => {}
-            AssignOp::Add => {
-                self.emit(Op::Add(lhs_reg));
-            }
-            AssignOp::Sub => {
-                self.emit(Op::Sub(lhs_reg));
-            }
-            AssignOp::Mul => {
-                self.emit(Op::Mul(lhs_reg));
-            }
-            AssignOp::Div => {
-                self.emit(Op::Div(lhs_reg));
-            }
-            AssignOp::Mod => {
-                self.emit(Op::Mod(lhs_reg));
-            }
+            AssignOp::Add => { self.emit(Op::Add(lhs_reg)); }
+            AssignOp::Sub => { self.emit(Op::Sub(lhs_reg)); }
+            AssignOp::Mul => { self.emit(Op::Mul(lhs_reg)); }
+            AssignOp::Div => { self.emit(Op::Div(lhs_reg)); }
+            AssignOp::Mod => { self.emit(Op::Mod(lhs_reg)); }
+            AssignOp::Pow => { self.emit(Op::Pow(lhs_reg)); }
+            AssignOp::BitAnd => { self.emit(Op::BitAnd(lhs_reg)); }
+            AssignOp::BitOr => { self.emit(Op::BitOr(lhs_reg)); }
+            AssignOp::BitXor => { self.emit(Op::BitXor(lhs_reg)); }
+            AssignOp::Shl => { self.emit(Op::Shl(lhs_reg)); }
+            AssignOp::Shr => { self.emit(Op::Shr(lhs_reg)); }
+            AssignOp::Ushr => { self.emit(Op::Ushr(lhs_reg)); }
             AssignOp::And | AssignOp::Or | AssignOp::Nullish => {}
         }
         Ok(())
@@ -1621,6 +2144,78 @@ impl Compiler {
                     obj: obj_reg,
                     key: key_reg,
                 });
+                Ok(())
+            }
+            Expr::Array(elems) if op == AssignOp::Assign => {
+                self.compile_expr(value)?;
+                let arr_reg = self.alloc_reg();
+                self.emit(Op::Star(arr_reg));
+                let idx_reg = self.alloc_reg();
+                for (i, el) in elems.iter().enumerate() {
+                    if let ArrayElem::Expr(t) = el {
+                        if matches!(t, Expr::Undefined) {
+                            continue;
+                        }
+                        self.emit(Op::LdaSmi(i as i32));
+                        self.emit(Op::Star(idx_reg));
+                        self.emit(Op::GetKeyedProp { obj: arr_reg, key: idx_reg });
+                        let tmp = self.alloc_reg();
+                        self.emit(Op::Star(tmp));
+                        match t {
+                            Expr::Ident(n) => self.emit_store_var(n),
+                            Expr::Member { object, property, .. } => {
+                                let o = self.alloc_reg();
+                                self.compile_expr(object)?;
+                                self.emit(Op::Star(o));
+                                self.emit(Op::Ldar(tmp));
+                                let nc = self.add_str_const(property);
+                                let ic = self.alloc_ic();
+                                self.emit(Op::SetNamedProp { obj: o, name: nc, ic_slot: ic });
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                self.emit(Op::Ldar(arr_reg));
+                Ok(())
+            }
+            Expr::Object(props) if op == AssignOp::Assign => {
+                self.compile_expr(value)?;
+                let obj_reg = self.alloc_reg();
+                self.emit(Op::Star(obj_reg));
+                for p in props {
+                    if let ObjectProp::KeyValue { key: Expr::String(k), value: target_expr, .. } = p {
+                        let nc = self.add_str_const(k);
+                        let ic = self.alloc_ic();
+                        self.emit(Op::GetNamedProp { obj: obj_reg, name: nc, ic_slot: ic });
+                        let tmp = self.alloc_reg();
+                        self.emit(Op::Star(tmp));
+                        match target_expr {
+                            Expr::Ident(n) => self.emit_store_var(n),
+                            Expr::Member { object, property, .. } => {
+                                let o = self.alloc_reg();
+                                self.compile_expr(object)?;
+                                self.emit(Op::Star(o));
+                                self.emit(Op::Ldar(tmp));
+                                let pnc = self.add_str_const(property);
+                                let pic = self.alloc_ic();
+                                self.emit(Op::SetNamedProp { obj: o, name: pnc, ic_slot: pic });
+                            }
+                            Expr::Index { object, index, .. } => {
+                                let o = self.alloc_reg();
+                                self.compile_expr(object)?;
+                                self.emit(Op::Star(o));
+                                let idx = self.alloc_reg();
+                                self.compile_expr(index)?;
+                                self.emit(Op::Star(idx));
+                                self.emit(Op::Ldar(tmp));
+                                self.emit(Op::SetKeyedProp { obj: o, key: idx });
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                self.emit(Op::Ldar(obj_reg));
                 Ok(())
             }
             _ => Err(V8Error::SyntaxError("invalid assignment target".into())),

@@ -25,10 +25,13 @@ honeycomb-skia = { path = "crates/honeycomb-skia" }
 honeycomb-blink = { path = "crates/honeycomb-blink" }
 honeycomb-chromium = { path = "crates/honeycomb-chromium" }
 
-# Tuned for small, light native binaries (< 4 MB stripped)
+# Tuned for small, light native binaries (< 4 MB stripped) while keeping solid-v8 VM hot
 [profile.release]
 opt-level = "z"
 lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+[profile.release.package.solid-v8]
+opt-level = 3

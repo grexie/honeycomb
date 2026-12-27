@@ -14,12 +14,13 @@ pub mod bytecode;
 pub mod heap;
 pub mod lexer;
 pub mod parser;
+pub mod regex;
 pub mod solid_ir;
 pub mod value;
 pub mod vm;
 
 pub use builtins::{json_parse, json_stringify};
-pub use heap::{Heap, HeapStats, ObjectKind};
+pub use heap::{Heap, HeapStats, ObjectKind, TypedArrayKind};
 pub use solid_ir::SolidIrModule;
 pub use value::{JsValue, MapId, ObjId, V8Error};
 pub use vm::{HostPropGetter, HostPropSetter, Isolate, IsolateConfig, NativeFn};
@@ -146,5 +147,69 @@ mod tests {
         // Dynamic JS constructs must explicitly bail out of static Solid-IR tier
         let bail = SolidIrModule::compile_js("const o = { a: 1 }; o;", "dyn").unwrap_err();
         assert!(matches!(bail, V8Error::TypeError(_)));
+    }
+
+    #[test]
+    fn es2022_classes_regex_typed_arrays_and_try_finally_unwinding() {
+        let mut iso = Isolate::new(IsolateConfig::default()).unwrap();
+        let res = iso
+            .eval(
+                r##"
+                class Base {
+                    static { Base.prototype.isBase = true; }
+                    constructor(v = 10, w = 20) { this._v = v + w; }
+                    get val() { return this._v; }
+                    set val(x) { this._v = x; }
+                }
+                class Sub extends Base {
+                    static { Sub.prototype.isSub = true; }
+                    extra = 5;
+                }
+                const s = new Sub(1, 2);
+                const re = /#pragma\s+(\w+)\s+([\s\S]*?)#end/g;
+                const replaced = "#pragma foo hello world #end".replace(re, (_, k, body) => k.toUpperCase() + ":" + body.trim());
+                const buf = new ArrayBuffer(16);
+                const f32 = new Float32Array(buf);
+                f32[0] = 3.5;
+                const dv = new DataView(buf);
+                const decoded = new TextDecoder().decode(new TextEncoder().encode("honeycomb"));
+                function sumArgs() { return Array.from(arguments).reduce((a, b) => a + b, 0); }
+                const log = [];
+                try {
+                    outer: {
+                        try {
+                            log.push("body");
+                            break outer;
+                        } finally {
+                            log.push("inner");
+                        }
+                    }
+                } finally {
+                    log.push("outer");
+                }
+                let threw = false;
+                try {
+                    try { throw new Error("boom"); } finally { log.push("rethrow_fin"); }
+                } catch (e) {
+                    threw = String(e.message || e).includes("boom");
+                }
+                JSON.stringify({
+                    inst: (s instanceof Base) && (s instanceof Sub) && s.isBase && s.isSub,
+                    val: s.val + s.extra,
+                    replaced,
+                    f32: dv.getFloat32(0, true),
+                    decoded,
+                    args: sumArgs(1, 2, 3, 4),
+                    log: log.join(","),
+                    threw,
+                });
+                "##,
+                "es2022.js",
+            )
+            .unwrap();
+        assert_eq!(
+            res.to_string_primitive(),
+            r#"{"inst":true,"val":8,"replaced":"FOO:hello world","f32":3.5,"decoded":"honeycomb","args":10,"log":"body,inner,outer,rethrow_fin","threw":true}"#
+        );
     }
 }

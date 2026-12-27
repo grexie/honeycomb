@@ -75,6 +75,7 @@ pub struct Document {
     pub url: String,
     pub hovered_node: Option<NodeId>,
     pub focused_node: Option<NodeId>,
+    pub current_script: Option<NodeId>,
     pub input_values: HashMap<NodeId, String>,
     pub title_override: Option<String>,
     pub dirty: bool,
@@ -98,6 +99,7 @@ impl Document {
             url: "about:blank".to_string(),
             hovered_node: None,
             focused_node: None,
+            current_script: None,
             input_values: HashMap::new(),
             title_override: None,
             dirty: true,
@@ -166,6 +168,36 @@ impl Document {
             self.nodes[child].parent = None;
         }
         self.dirty = true;
+    }
+
+    pub fn insert_before(&mut self, parent: NodeId, new_child: NodeId, ref_child: Option<NodeId>) {
+        if parent >= self.nodes.len() || new_child >= self.nodes.len() || parent == new_child {
+            return;
+        }
+        if let Some(old_p) = self.nodes[new_child].parent {
+            self.nodes[old_p].children.retain(|&c| c != new_child);
+        }
+        self.nodes[new_child].parent = Some(parent);
+        if let Some(rc) = ref_child {
+            if let Some(pos) = self.nodes[parent].children.iter().position(|&c| c == rc) {
+                self.nodes[parent].children.insert(pos, new_child);
+                self.dirty = true;
+                return;
+            }
+        }
+        self.nodes[parent].children.push(new_child);
+        self.dirty = true;
+    }
+
+    pub fn contains_node(&self, ancestor: NodeId, target: NodeId) -> bool {
+        let mut cur = Some(target);
+        while let Some(id) = cur {
+            if id == ancestor {
+                return true;
+            }
+            cur = self.nodes.get(id).and_then(|n| n.parent);
+        }
+        false
     }
 
     pub fn replace_child(&mut self, parent: NodeId, new_child: NodeId, old_child: NodeId) {

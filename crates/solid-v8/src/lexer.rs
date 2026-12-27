@@ -103,8 +103,15 @@ pub enum TokenKind {
     PlusEq,
     MinusEq,
     StarEq,
+    StarStarEq,
     SlashEq,
     PercentEq,
+    AmpEq,
+    PipeEq,
+    CaretEq,
+    ShlEq,
+    ShrEq,
+    UshrEq,
     AmpAmpEq,
     PipePipeEq,
     QuestionQuestionEq,
@@ -361,19 +368,32 @@ impl<'a> Lexer<'a> {
     fn read_regex(&mut self) -> Result<TokenKind, V8Error> {
         let mut pat = String::new();
         let mut in_class = false;
-        while let Some(b) = self.bump() {
+        while self.pos < self.src.len() {
+            let b = self.src[self.pos];
             if b == b'\\' {
+                self.pos += 1;
                 pat.push('\\');
-                if let Some(n) = self.bump() {
-                    pat.push(n as char);
+                if self.pos < self.src.len() {
+                    let s = std::str::from_utf8(&self.src[self.pos..]).unwrap_or("");
+                    if let Some(ch) = s.chars().next() {
+                        pat.push(ch);
+                        self.pos += ch.len_utf8();
+                    }
                 }
                 continue;
             }
             if b == b'[' {
                 in_class = true;
+                pat.push('[');
+                self.pos += 1;
+                continue;
             } else if b == b']' {
                 in_class = false;
+                pat.push(']');
+                self.pos += 1;
+                continue;
             } else if b == b'/' && !in_class {
+                self.pos += 1;
                 let mut flags = String::new();
                 while let Some(f) = self.peek() {
                     if f.is_ascii_alphabetic() {
@@ -385,7 +405,11 @@ impl<'a> Lexer<'a> {
                 }
                 return Ok(TokenKind::Regex(pat, flags));
             }
-            pat.push(b as char);
+            let s = std::str::from_utf8(&self.src[self.pos..])
+                .map_err(|_| V8Error::SyntaxError("invalid UTF-8 in regex".into()))?;
+            let ch = s.chars().next().unwrap();
+            pat.push(ch);
+            self.pos += ch.len_utf8();
         }
         Err(V8Error::SyntaxError("unterminated regular expression".into()))
     }
@@ -461,13 +485,20 @@ impl<'a> Lexer<'a> {
                 break;
             }
         }
-        if self.peek() == Some(b'.') && self.peek2().map(|b| b.is_ascii_digit()).unwrap_or(false) {
-            self.bump();
-            while let Some(b) = self.peek() {
-                if b.is_ascii_digit() || b == b'_' {
-                    self.bump();
-                } else {
-                    break;
+        if first != b'.' && self.peek() == Some(b'.') {
+            let next2 = self.peek2();
+            if next2.map(|b| b.is_ascii_digit()).unwrap_or(false)
+                || !next2
+                    .map(|b| b.is_ascii_alphabetic() || b == b'_' || b == b'$' || b == b'.')
+                    .unwrap_or(false)
+            {
+                self.bump();
+                while let Some(b) = self.peek() {
+                    if b.is_ascii_digit() || b == b'_' {
+                        self.bump();
+                    } else {
+                        break;
+                    }
                 }
             }
         }
@@ -484,8 +515,13 @@ impl<'a> Lexer<'a> {
                 }
             }
         }
+        // Optional BigInt suffix `n`
+        if self.peek() == Some(b'n') {
+            self.bump();
+        }
         let s: String = std::str::from_utf8(&self.src[start..self.pos])
             .unwrap_or("0")
+            .trim_end_matches('n')
             .chars()
             .filter(|&c| c != '_')
             .collect();
@@ -527,7 +563,26 @@ impl<'a> Lexer<'a> {
             b',' => TokenKind::Comma,
             b':' => TokenKind::Colon,
             b'~' => TokenKind::Tilde,
-            b'^' => TokenKind::Caret,
+            b'^' => {
+                if self.peek() == Some(b'=') {
+                    self.bump();
+                    TokenKind::CaretEq
+                } else {
+                    TokenKind::Caret
+                }
+            }
+            b'#' => {
+                let start = self.pos - 1;
+                while let Some(n) = self.peek() {
+                    if n.is_ascii_alphanumeric() || n == b'_' || n == b'$' {
+                        self.bump();
+                    } else {
+                        break;
+                    }
+                }
+                let word = std::str::from_utf8(&self.src[start..self.pos]).unwrap_or("#");
+                TokenKind::Ident(word.to_string())
+            }
             b'.' => {
                 if self.peek() == Some(b'.') && self.peek2() == Some(b'.') {
                     self.pos += 2;
@@ -582,7 +637,12 @@ impl<'a> Lexer<'a> {
             b'*' => match self.peek() {
                 Some(b'*') => {
                     self.bump();
-                    TokenKind::StarStar
+                    if self.peek() == Some(b'=') {
+                        self.bump();
+                        TokenKind::StarStarEq
+                    } else {
+                        TokenKind::StarStar
+                    }
                 }
                 Some(b'=') => {
                     self.bump();
@@ -644,7 +704,12 @@ impl<'a> Lexer<'a> {
                 }
                 Some(b'<') => {
                     self.bump();
-                    TokenKind::Shl
+                    if self.peek() == Some(b'=') {
+                        self.bump();
+                        TokenKind::ShlEq
+                    } else {
+                        TokenKind::Shl
+                    }
                 }
                 _ => TokenKind::Lt,
             },
@@ -657,7 +722,15 @@ impl<'a> Lexer<'a> {
                     self.bump();
                     if self.peek() == Some(b'>') {
                         self.bump();
-                        TokenKind::Ushr
+                        if self.peek() == Some(b'=') {
+                            self.bump();
+                            TokenKind::UshrEq
+                        } else {
+                            TokenKind::Ushr
+                        }
+                    } else if self.peek() == Some(b'=') {
+                        self.bump();
+                        TokenKind::ShrEq
                     } else {
                         TokenKind::Shr
                     }
@@ -674,6 +747,10 @@ impl<'a> Lexer<'a> {
                         TokenKind::AmpAmp
                     }
                 }
+                Some(b'=') => {
+                    self.bump();
+                    TokenKind::AmpEq
+                }
                 _ => TokenKind::Amp,
             },
             b'|' => match self.peek() {
@@ -685,6 +762,10 @@ impl<'a> Lexer<'a> {
                     } else {
                         TokenKind::PipePipe
                     }
+                }
+                Some(b'=') => {
+                    self.bump();
+                    TokenKind::PipeEq
                 }
                 _ => TokenKind::Pipe,
             },
@@ -713,7 +794,6 @@ impl<'a> Lexer<'a> {
                     "do" => TokenKind::Do,
                     "for" => TokenKind::For,
                     "in" => TokenKind::In,
-                    "of" => TokenKind::Of,
                     "break" => TokenKind::Break,
                     "continue" => TokenKind::Continue,
                     "switch" => TokenKind::Switch,

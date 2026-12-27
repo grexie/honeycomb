@@ -82,6 +82,7 @@ impl SolidIrModule {
                 name: fname,
                 params,
                 body,
+                ..
             } = s
             {
                 let f = lower_func(fname, params, body, &func_names)?;
