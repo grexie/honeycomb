@@ -1,0 +1,9 @@
+[app]
+name = "honeycomb"
+entry = "dist/honeycomb-guest.solid"
+mode = "auto"
+
+[metering]
+fuel_default = 50_000_000
+epoch_interval_ms = 20
+max_memory_bytes = 67_108_864

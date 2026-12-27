@@ -1,0 +1,15 @@
+[package]
+name = "honeycomb-embed"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Embeddable Rust & C ABI library for Honeycomb browser (headless & native solid-ui)"
+
+[lib]
+name = "honeycomb_embed"
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[dependencies]
+honeycomb-chromium.workspace = true
+solid-v8.workspace = true

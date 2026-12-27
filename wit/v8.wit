@@ -1,0 +1,39 @@
+package solid:v8@0.1.0;
+
+interface isolate {
+    record isolate-config {
+        max-fuel: u64,
+        max-heap-objects: u32,
+        max-heap-bytes: u64,
+        max-call-depth: u32,
+    }
+
+    record heap-stats {
+        live-objects: u32,
+        live-bytes: u64,
+        max-bytes: u64,
+        hidden-classes: u32,
+        gc-runs: u32,
+        instructions-executed: u64,
+    }
+
+    record eval-result {
+        value-text: string,
+        value-json: string,
+        console-output: list<string>,
+        instructions-used: u64,
+    }
+
+    create-isolate: func(config: isolate-config) -> result<u64, string>;
+    destroy-isolate: func(isolate-id: u64) -> result<_, string>;
+    eval: func(isolate-id: u64, source: string, filename: string) -> result<eval-result, string>;
+    call-global: func(isolate-id: u64, name: string, args-json: list<string>) -> result<eval-result, string>;
+    compile-to-solid-ir: func(source: string, module-name: string) -> result<string, string>;
+    compile-to-solid-wasm: func(source: string, module-name: string) -> result<list<u8>, string>;
+    gc: func(isolate-id: u64) -> result<heap-stats, string>;
+    heap-stats: func(isolate-id: u64) -> result<heap-stats, string>;
+}
+
+world v8-host {
+    import isolate;
+}

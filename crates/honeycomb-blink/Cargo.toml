@@ -1,0 +1,11 @@
+[package]
+name = "honeycomb-blink"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Zero-dependency pure-Rust Blink-architecture web engine (HTML5, CSS3, DOM, V8 bindings, LayoutNG, Paint) for Honeycomb"
+
+[dependencies]
+honeycomb-skia.workspace = true
+solid-v8.workspace = true

@@ -1,0 +1,32 @@
+package solid:honeycomb@0.1.0;
+
+interface browser {
+    record viewport {
+        width: u32,
+        height: u32,
+        scale-factor: f32,
+    }
+
+    record page-info {
+        page-id: u64,
+        url: string,
+        title: string,
+        can-go-back: bool,
+        can-go-forward: bool,
+    }
+
+    create-page: func(viewport: viewport, headless: bool) -> result<u64, string>;
+    close-page: func(page-id: u64) -> result<_, string>;
+    navigate: func(page-id: u64, url: string) -> result<page-info, string>;
+    set-html: func(page-id: u64, html: string, base-url: string) -> result<page-info, string>;
+    eval-js: func(page-id: u64, script: string) -> result<string, string>;
+    dump-dom: func(page-id: u64) -> result<string, string>;
+    screenshot-png: func(page-id: u64) -> result<list<u8>, string>;
+    render-rgba: func(page-id: u64) -> result<list<u8>, string>;
+    click-selector: func(page-id: u64, selector: string) -> result<bool, string>;
+    type-text: func(page-id: u64, selector: string, text: string) -> result<bool, string>;
+}
+
+world honeycomb-host {
+    import browser;
+}

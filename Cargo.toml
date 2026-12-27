@@ -1,0 +1,34 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/solid-v8",
+    "crates/honeycomb-skia",
+    "crates/honeycomb-blink",
+    "crates/honeycomb-chromium",
+    "crates/honeycomb-embed",
+    "crates/honeycomb-cli",
+]
+exclude = [
+    "crates/honeycomb-solid-guest",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/grexie/honeycomb"
+
+[workspace.dependencies]
+solid-ui = { path = "../solid-wasm/crates/solid-ui", default-features = false, features = ["native-os"] }
+solid-v8 = { path = "crates/solid-v8" }
+honeycomb-skia = { path = "crates/honeycomb-skia" }
+honeycomb-blink = { path = "crates/honeycomb-blink" }
+honeycomb-chromium = { path = "crates/honeycomb-chromium" }
+
+# Tuned for small, light native binaries (< 4 MB stripped)
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

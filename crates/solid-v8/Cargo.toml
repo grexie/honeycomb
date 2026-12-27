@@ -1,0 +1,9 @@
+[package]
+name = "solid-v8"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pure-Rust V8-architecture JavaScript engine ported to Solid with Ignition bytecode VM, hidden classes, GC, and Solid-IR/Wasm compiler"
+
+[dependencies]

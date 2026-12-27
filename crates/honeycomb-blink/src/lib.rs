@@ -1,0 +1,296 @@
+//! `honeycomb-blink` — Pure-Rust Blink-architecture web engine for Honeycomb.
+
+pub mod bindings;
+pub mod css;
+pub mod dom;
+pub mod html;
+pub mod layout;
+pub mod paint;
+
+use bindings::{dispatch_dom_event, install_dom_bindings, EventRegistry};
+use css::{compute_styles, ComputedStyle};
+use dom::{Document, NodeId};
+use html::parse_html;
+use layout::{build_layout, LayoutBox};
+use paint::paint_layout;
+use honeycomb_skia::{SkColor, SkSurface};
+use solid_v8::{Isolate, IsolateConfig, V8Error};
+use std::cell::RefCell;
+use std::rc::Rc;
+
+/// Complete Blink Web Page engine combining HTML5, CSS3, DOM, `solid-v8`, LayoutNG, and Skia Paint.
+pub struct BlinkPage {
+    pub doc: Rc<RefCell<Document>>,
+    pub events: Rc<RefCell<EventRegistry>>,
+    pub isolate: Isolate,
+    pub styles: Vec<ComputedStyle>,
+    pub layout_tree: Option<LayoutBox>,
+    pub viewport_w: u32,
+    pub viewport_h: u32,
+    pub scroll_y: f32,
+}
+
+impl BlinkPage {
+    pub fn new(width: u32, height: u32) -> Result<Self, V8Error> {
+        let doc = Rc::new(RefCell::new(Document::new()));
+        let events = Rc::new(RefCell::new(EventRegistry::default()));
+        let mut isolate = Isolate::new(IsolateConfig::default())?;
+        install_dom_bindings(&mut isolate, doc.clone(), events.clone(), (width, height))?;
+        Ok(Self {
+            doc,
+            events,
+            isolate,
+            styles: Vec::new(),
+            layout_tree: None,
+            viewport_w: width.max(1),
+            viewport_h: height.max(1),
+            scroll_y: 0.0,
+        })
+    }
+
+    pub fn resize(&mut self, width: u32, height: u32) {
+        self.viewport_w = width.max(1);
+        self.viewport_h = height.max(1);
+        self.isolate.set_global("innerWidth", solid_v8::JsValue::Smi(self.viewport_w as i32));
+        self.isolate.set_global("innerHeight", solid_v8::JsValue::Smi(self.viewport_h as i32));
+        self.doc.borrow_mut().dirty = true;
+    }
+
+    /// Loads HTML into a fresh DOM + fresh `solid-v8` Isolate, executes inline `<script>` blocks,
+    /// and computes initial styles + layout.
+    pub fn load_html(&mut self, html: &str, url: &str) -> Result<(), V8Error> {
+        let parsed = parse_html(html, url);
+        let scripts: Vec<String> = parsed
+            .nodes
+            .iter()
+            .filter(|n| n.tag() == Some("script") && n.attr("src").is_none())
+            .map(|n| parsed.text_content(n.id))
+            .filter(|s| !s.trim().is_empty())
+            .collect();
+
+        let prev_storage = self.events.borrow().local_storage.clone();
+        self.doc = Rc::new(RefCell::new(parsed));
+        self.events = Rc::new(RefCell::new(EventRegistry {
+            local_storage: prev_storage,
+            ..Default::default()
+        }));
+        self.isolate = Isolate::new(IsolateConfig::default())?;
+        install_dom_bindings(
+            &mut self.isolate,
+            self.doc.clone(),
+            self.events.clone(),
+            (self.viewport_w, self.viewport_h),
+        )?;
+        self.scroll_y = 0.0;
+
+        for (idx, code) in scripts.iter().enumerate() {
+            let _ = self.isolate.eval(code, &format!("<script#{idx}>"));
+        }
+        let _ = self.isolate.run_pending_timers();
+        self.ensure_layout();
+        Ok(())
+    }
+
+    pub fn eval_js(&mut self, code: &str) -> Result<String, V8Error> {
+        let v = self.isolate.eval(code, "<eval>")?;
+        self.ensure_layout();
+        Ok(self.isolate.to_string(&v))
+    }
+
+    pub fn ensure_layout(&mut self) {
+        if self.doc.borrow().dirty || self.layout_tree.is_none() {
+            let doc_ref = self.doc.borrow();
+            let vw = self.viewport_w as f32;
+            let vh = self.viewport_h as f32;
+            self.styles = compute_styles(&doc_ref, vw, vh);
+            self.layout_tree = Some(build_layout(&doc_ref, &self.styles, vw, vh));
+            drop(doc_ref);
+            self.doc.borrow_mut().dirty = false;
+        }
+    }
+
+    /// Renders the current page into `surface` starting at `y_offset` (e.g. below browser chrome).
+    pub fn render_into(&mut self, surface: &mut SkSurface, y_offset: f32) {
+        self.ensure_layout();
+        let Some(ref tree) = self.layout_tree else { return };
+        let doc_ref = self.doc.borrow();
+        let bg = self
+            .styles
+            .get(tree.node_id)
+            .map(|s| s.background_color)
+            .filter(|c| c.a > 0)
+            .unwrap_or(SkColor::WHITE);
+        let pic = paint_layout(&doc_ref, &self.styles, tree, self.scroll_y);
+        let mut canvas = surface.canvas();
+        canvas.save();
+        canvas.clip_rect(honeycomb_skia::SkRect::from_xywh(
+            0.0,
+            y_offset,
+            self.viewport_w as f32,
+            self.viewport_h as f32,
+        ));
+        canvas.translate(0.0, y_offset);
+        canvas.draw_rect(
+            honeycomb_skia::SkRect::from_xywh(0.0, 0.0, self.viewport_w as f32, self.viewport_h as f32),
+            &honeycomb_skia::SkPaint::fill(bg),
+        );
+        pic.replay(&mut canvas);
+        canvas.restore();
+    }
+
+    pub fn render_surface(&mut self) -> SkSurface {
+        let mut surface = SkSurface::new(self.viewport_w, self.viewport_h);
+        self.render_into(&mut surface, 0.0);
+        surface
+    }
+
+    pub fn hit_test(&mut self, x: f32, y: f32) -> Option<NodeId> {
+        self.ensure_layout();
+        self.layout_tree
+            .as_ref()
+            .and_then(|t| t.hit_test(x, y + self.scroll_y))
+    }
+
+    /// Clicks at viewport `(x, y)`. Returns optional `<a href="...">` link target to navigate to.
+    pub fn click_at(&mut self, x: f32, y: f32) -> Option<String> {
+        let hit = self.hit_test(x, y)?;
+        self.click_node(hit)
+    }
+
+    pub fn click_selector(&mut self, selector: &str) -> bool {
+        let found = self.doc.borrow().query_selector(selector);
+        if let Some(nid) = found {
+            let _ = self.click_node(nid);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn click_node(&mut self, nid: NodeId) -> Option<String> {
+        // Focus input if clicked
+        let mut cur = Some(nid);
+        let mut href = None;
+        while let Some(id) = cur {
+            let d = self.doc.borrow();
+            if let Some(n) = d.nodes.get(id) {
+                if n.tag() == Some("input") {
+                    drop(d);
+                    self.doc.borrow_mut().focused_node = Some(id);
+                    self.doc.borrow_mut().dirty = true;
+                    break;
+                }
+                if n.tag() == Some("a") {
+                    if let Some(h) = n.attr("href") {
+                        href = Some(h.to_string());
+                    }
+                }
+                cur = n.parent;
+            } else {
+                break;
+            }
+        }
+        let _ = dispatch_dom_event(&mut self.isolate, &self.doc, &self.events, nid, "click");
+        self.ensure_layout();
+        if let Some(nav) = self.events.borrow_mut().pending_nav.take() {
+            return Some(nav);
+        }
+        href
+    }
+
+    pub fn type_into(&mut self, selector: &str, text: &str) -> bool {
+        let Some(nid) = self.doc.borrow().query_selector(selector) else {
+            return false;
+        };
+        let mut cur = self.doc.borrow().input_value(nid);
+        cur.push_str(text);
+        self.doc.borrow_mut().set_input_value(nid, cur);
+        let _ = dispatch_dom_event(&mut self.isolate, &self.doc, &self.events, nid, "input");
+        self.ensure_layout();
+        true
+    }
+
+    pub fn scroll_by(&mut self, dy: f32) {
+        let max_scroll = self
+            .layout_tree
+            .as_ref()
+            .map(|t| (t.rect.height - self.viewport_h as f32).max(0.0))
+            .unwrap_or(0.0);
+        self.scroll_y = (self.scroll_y + dy).clamp(0.0, max_scroll);
+    }
+
+    pub fn title(&self) -> String {
+        self.doc.borrow().title()
+    }
+
+    pub fn url(&self) -> String {
+        self.doc.borrow().url.clone()
+    }
+
+    pub fn dump_dom(&self) -> String {
+        self.doc.borrow().outer_html(0)
+    }
+
+    pub fn console_logs(&self) -> &[String] {
+        self.isolate.console_output()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn html_css_v8_dom_mutation_layout_and_paint() {
+        let mut page = BlinkPage::new(800, 600).unwrap();
+        page.load_html(
+            r#"<!DOCTYPE html>
+            <html>
+            <head>
+                <title>Honeycomb Test</title>
+                <style>
+                    :root { --accent: #f59e0b; }
+                    body { background: #111827; color: #f9fafb; padding: 24px; }
+                    .card { display: flex; gap: 12px; padding: 16px; background: var(--accent); border-radius: 12px; }
+                </style>
+            </head>
+            <body>
+                <h1 id="heading">Hello</h1>
+                <div class="card">
+                    <button id="btn">Click</button>
+                    <span id="out">0</span>
+                </div>
+                <script>
+                    let count = 0;
+                    const btn = document.getElementById("btn");
+                    const out = document.getElementById("out");
+                    btn.addEventListener("click", () => {
+                        count += 1;
+                        out.textContent = "clicks:" + count;
+                        document.title = "Clicked " + count;
+                    });
+                    document.getElementById("heading").textContent = "Honeycomb Ready";
+                </script>
+            </body>
+            </html>"#,
+            "https://honeycomb.test/",
+        )
+        .unwrap();
+
+        assert_eq!(page.title(), "Honeycomb Test");
+        assert!(page.dump_dom().contains("Honeycomb Ready"));
+
+        assert!(page.click_selector("#btn"));
+        assert!(page.click_selector("#btn"));
+        assert_eq!(page.title(), "Clicked 2");
+        assert!(page.dump_dom().contains("clicks:2"));
+
+        let surface = page.render_surface();
+        assert_eq!(surface.width, 800);
+        assert_eq!(surface.height, 600);
+        // Dark background pixel
+        assert_eq!(surface.pixel(2, 2), SkColor::rgb(17, 24, 39));
+        let png = surface.encode_png().unwrap();
+        assert_eq!(&png[0..8], b"\x89PNG\r\n\x1a\n");
+    }
+}

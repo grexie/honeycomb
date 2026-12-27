@@ -1,0 +1,4 @@
+/target
+/crates/honeycomb-solid-guest/target
+/dist
+.DS_Store

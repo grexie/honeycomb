@@ -1,0 +1,15 @@
+[package]
+name = "honeycomb-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Honeycomb lightweight pure-Rust Solid browser CLI (< 4 MB native executable)"
+
+[[bin]]
+name = "honeycomb"
+path = "src/main.rs"
+
+[dependencies]
+honeycomb-chromium.workspace = true
+solid-v8.workspace = true

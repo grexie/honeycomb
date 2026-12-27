@@ -1,0 +1,13 @@
+[package]
+name = "honeycomb-chromium"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Zero-dependency pure-Rust Chromium-architecture browser shell, origin security, networking, chrome UI, and authenticated CDP server"
+
+[dependencies]
+solid-ui.workspace = true
+solid-v8.workspace = true
+honeycomb-skia.workspace = true
+honeycomb-blink.workspace = true

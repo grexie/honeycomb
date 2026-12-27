@@ -1,0 +1,18 @@
+[package]
+name = "honeycomb-solid-guest"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Portable wasm32-wasip2 Honeycomb headless renderer & solid-v8 guest component for Solid"
+
+[dependencies]
+solid-v8 = { path = "../solid-v8" }
+honeycomb-skia = { path = "../honeycomb-skia" }
+honeycomb-blink = { path = "../honeycomb-blink" }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
