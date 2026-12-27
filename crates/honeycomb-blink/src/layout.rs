@@ -2,10 +2,11 @@
 
 use crate::css::{
     AlignItems, ComputedStyle, Display, FlexDirection, GridTrack, JustifyContent, Length, Position,
-    TextAlign,
+    TextAlign, TextTransform,
 };
 use crate::dom::{Document, NodeId, NodeKind};
-use honeycomb_skia::{SkFont, SkRect};
+use honeycomb_skia::{SkFont, SkImage, SkRect};
+use std::collections::HashMap;
 
 #[derive(Debug, Clone)]
 pub struct TextLine {
@@ -55,22 +56,26 @@ impl LayoutBox {
 pub fn build_layout(
     doc: &Document,
     styles: &[ComputedStyle],
+    images: &HashMap<String, SkImage>,
     viewport_w: f32,
     viewport_h: f32,
 ) -> LayoutBox {
     let start = doc.find_first_tag("body").or_else(|| doc.find_first_tag("html")).unwrap_or(0);
-    layout_node(doc, styles, start, 0.0, 0.0, viewport_w, viewport_h, viewport_w, viewport_h)
+    let root_cb = SkRect::from_xywh(0.0, 0.0, viewport_w, viewport_h);
+    layout_node(doc, styles, images, start, 0.0, 0.0, viewport_w, viewport_h, root_cb, viewport_w, viewport_h)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn layout_node(
     doc: &Document,
     styles: &[ComputedStyle],
+    images: &HashMap<String, SkImage>,
     node_id: NodeId,
     origin_x: f32,
     origin_y: f32,
     avail_w: f32,
     avail_h: f32,
+    cb: SkRect,
     vw: f32,
     vh: f32,
 ) -> LayoutBox {
@@ -86,29 +91,40 @@ fn layout_node(
     let horiz_extra = pad_l + pad_r + bw_l + bw_r;
     let vert_extra = pad_t + pad_b + bw_t + bw_b;
 
-    let mut box_w = match st.width.resolve(avail_w) {
+    let is_abs = matches!(st.position, Position::Absolute | Position::Fixed);
+    let ref_w = if is_abs { cb.width } else { avail_w };
+    let ref_h = if is_abs { cb.height } else { avail_h };
+
+    let is_img = doc.nodes[node_id].tag() == Some("img");
+    let mut box_w = match st.width.resolve(ref_w) {
         Some(w) => {
-            if st.box_sizing_border_box {
-                w
-            } else {
-                w + horiz_extra
-            }
+            if st.box_sizing_border_box { w } else { w + horiz_extra }
         }
         None => {
-            if matches!(st.display, Display::Inline | Display::InlineBlock) {
-                estimate_intrinsic_width(doc, styles, node_id, avail_w) + horiz_extra
+            if is_img {
+                let attr_w = doc.nodes[node_id]
+                    .attr("width")
+                    .and_then(|s| s.parse::<f32>().ok());
+                let src = doc.nodes[node_id].attr("src").unwrap_or("");
+                let img_w = images.get(src).map(|im| im.width as f32);
+                attr_w.or(img_w).unwrap_or(0.0).min(ref_w) + horiz_extra
+            } else if is_abs && st.left != Length::Auto && st.right != Length::Auto {
+                let l = st.left.resolve(cb.width).unwrap_or(0.0);
+                let r = st.right.resolve(cb.width).unwrap_or(0.0);
+                (cb.width - l - r).max(0.0)
+            } else if matches!(st.display, Display::Inline | Display::InlineBlock) {
+                estimate_intrinsic_width(doc, styles, images, node_id, avail_w) + horiz_extra
             } else {
-                (avail_w - st.margin[3] - st.margin[1]).max(0.0)
+                (ref_w - st.margin[3] - st.margin[1]).max(0.0)
             }
         }
     };
-    if let Some(min_w) = st.min_width.resolve(avail_w) {
+    if let Some(min_w) = st.min_width.resolve(ref_w) {
         box_w = box_w.max(min_w);
     }
-    if let Some(max_w) = st.max_width.resolve(avail_w) {
+    if let Some(max_w) = st.max_width.resolve(ref_w) {
         box_w = box_w.min(max_w);
     }
-    box_w = box_w.min(avail_w.max(box_w));
 
     let mut box_x = origin_x + st.margin[3];
     if st.margin_left_auto && st.margin_right_auto && box_w < avail_w {
@@ -119,18 +135,25 @@ fn layout_node(
     let mut box_y = origin_y + st.margin[0];
 
     if matches!(st.position, Position::Relative) {
-        if let Some(l) = st.left.resolve(avail_w) {
-            box_x += l;
+        if let Some(l) = st.left.resolve(cb.width) { box_x += l; }
+        if let Some(t) = st.top.resolve(cb.height) { box_y += t; }
+    } else if is_abs {
+        let base_cb = if st.position == Position::Fixed {
+            SkRect::from_xywh(0.0, 0.0, vw, vh)
+        } else {
+            cb
+        };
+        if let Some(l) = st.left.resolve(base_cb.width) {
+            box_x = base_cb.x + l;
+        } else if let Some(r) = st.right.resolve(base_cb.width) {
+            box_x = base_cb.right() - r - box_w;
+        } else {
+            box_x = base_cb.x;
         }
-        if let Some(t) = st.top.resolve(avail_h) {
-            box_y += t;
-        }
-    } else if matches!(st.position, Position::Absolute | Position::Fixed) {
-        if let Some(l) = st.left.resolve(vw) {
-            box_x = l;
-        }
-        if let Some(t) = st.top.resolve(vh) {
-            box_y = t;
+        if let Some(t) = st.top.resolve(base_cb.height) {
+            box_y = base_cb.y + t;
+        } else {
+            box_y = base_cb.y;
         }
     }
 
@@ -138,13 +161,33 @@ fn layout_node(
     let content_y = box_y + bw_t + pad_t;
     let content_w = (box_w - horiz_extra).max(0.0);
 
+    // Pre-resolve explicit height so absolute children inside this box know the containing block height
+    let explicit_h = st.height.resolve(ref_h).map(|h| {
+        if st.box_sizing_border_box { h } else { h + vert_extra }
+    });
+    let child_cb = if st.position != Position::Static {
+        SkRect::from_xywh(
+            box_x,
+            box_y,
+            box_w,
+            explicit_h.unwrap_or(ref_h),
+        )
+    } else {
+        cb
+    };
+
     let mut children = Vec::new();
     let mut text_lines = Vec::new();
     let mut content_h = 0.0f32;
 
     match &doc.nodes[node_id].kind {
         NodeKind::Text(t) => {
-            let trimmed = collapse_ws(t);
+            let mut trimmed = collapse_ws(t);
+            match st.text_transform {
+                TextTransform::Uppercase => trimmed = trimmed.to_uppercase(),
+                TextTransform::Lowercase => trimmed = trimmed.to_lowercase(),
+                TextTransform::None => {}
+            }
             if !trimmed.is_empty() {
                 let font = SkFont::new(st.font_size)
                     .with_bold(st.font_bold)
@@ -158,7 +201,35 @@ fn layout_node(
             }
         }
         NodeKind::Element { tag, .. } => {
-            if tag == "input" {
+            if tag == "img" {
+                let src = doc.nodes[node_id].attr("src").unwrap_or("");
+                let attr_w = doc.nodes[node_id].attr("width").and_then(|s| s.parse::<f32>().ok());
+                let attr_h = doc.nodes[node_id].attr("height").and_then(|s| s.parse::<f32>().ok());
+                let (iw, ih) = if let Some(img) = images.get(src) {
+                    (img.width as f32, img.height as f32)
+                } else {
+                    (attr_w.unwrap_or(0.0), attr_h.unwrap_or(0.0))
+                };
+                if iw > 0.0 && ih > 0.0 {
+                    let target_w = st
+                        .width
+                        .resolve(ref_w)
+                        .or(attr_w)
+                        .unwrap_or_else(|| iw.min(content_w.max(iw)));
+                    let target_w = if let Some(mw) = st.max_width.resolve(ref_w) {
+                        target_w.min(mw)
+                    } else {
+                        target_w
+                    };
+                    let target_h = st
+                        .height
+                        .resolve(ref_h)
+                        .or(attr_h)
+                        .unwrap_or_else(|| target_w * (ih / iw));
+                    box_w = target_w + horiz_extra;
+                    content_h = target_h;
+                }
+            } else if tag == "input" {
                 let val = doc.input_value(node_id);
                 let display_text = if val.is_empty() {
                     doc.nodes[node_id].attr("placeholder").unwrap_or("").to_string()
@@ -191,47 +262,20 @@ fn layout_node(
                 match st.display {
                     Display::Flex => {
                         content_h = layout_flex(
-                            doc,
-                            styles,
-                            &visible_children,
-                            st,
-                            content_x,
-                            content_y,
-                            content_w,
-                            avail_h,
-                            vw,
-                            vh,
-                            &mut children,
+                            doc, styles, images, &visible_children, st,
+                            content_x, content_y, content_w, explicit_h.unwrap_or(avail_h), child_cb, vw, vh, &mut children,
                         );
                     }
                     Display::Grid if !st.grid_cols.is_empty() => {
                         content_h = layout_grid(
-                            doc,
-                            styles,
-                            &visible_children,
-                            st,
-                            content_x,
-                            content_y,
-                            content_w,
-                            avail_h,
-                            vw,
-                            vh,
-                            &mut children,
+                            doc, styles, images, &visible_children, st,
+                            content_x, content_y, content_w, explicit_h.unwrap_or(avail_h), child_cb, vw, vh, &mut children,
                         );
                     }
                     _ => {
                         content_h = layout_flow(
-                            doc,
-                            styles,
-                            &visible_children,
-                            st,
-                            content_x,
-                            content_y,
-                            content_w,
-                            avail_h,
-                            vw,
-                            vh,
-                            &mut children,
+                            doc, styles, images, &visible_children, st,
+                            content_x, content_y, content_w, explicit_h.unwrap_or(avail_h), child_cb, vw, vh, &mut children,
                         );
                     }
                 }
@@ -240,39 +284,51 @@ fn layout_node(
         _ => {}
     }
 
-    let mut box_h = match st.height.resolve(avail_h) {
-        Some(h) => {
-            if st.box_sizing_border_box {
-                h
-            } else {
-                h + vert_extra
-            }
-        }
-        None => content_h + vert_extra,
-    };
-    if let Some(min_h) = st.min_height.resolve(avail_h) {
+    let mut box_h = explicit_h.unwrap_or(content_h + vert_extra);
+    if let Some(min_h) = st.min_height.resolve(ref_h) {
         box_h = box_h.max(min_h);
     }
+    if let Some(max_h) = st.max_height.resolve(ref_h) {
+        box_h = box_h.min(max_h);
+    }
 
-    LayoutBox {
+    // Bottom-anchored absolute positioning once height is known
+    let mut final_box = LayoutBox {
         node_id,
         rect: SkRect::from_xywh(box_x, box_y, box_w, box_h),
         content_rect: SkRect::from_xywh(content_x, content_y, content_w, (box_h - vert_extra).max(0.0)),
         text_lines,
         children,
+    };
+    if is_abs && st.top == Length::Auto && st.bottom != Length::Auto {
+        let base_cb = if st.position == Position::Fixed {
+            SkRect::from_xywh(0.0, 0.0, vw, vh)
+        } else {
+            cb
+        };
+        if let Some(b) = st.bottom.resolve(base_cb.height) {
+            let target_y = base_cb.bottom() - b - box_h;
+            let dy = target_y - final_box.rect.y;
+            if dy.abs() > 0.5 {
+                offset_layout_box(&mut final_box, 0.0, dy);
+            }
+        }
     }
+    final_box
 }
 
 #[allow(clippy::too_many_arguments)]
 fn layout_flow(
     doc: &Document,
     styles: &[ComputedStyle],
+    images: &HashMap<String, SkImage>,
     kids: &[NodeId],
     parent_style: &ComputedStyle,
     cx: f32,
     cy: f32,
     cw: f32,
     ah: f32,
+    cb: SkRect,
     vw: f32,
     vh: f32,
     out: &mut Vec<LayoutBox>,
@@ -283,43 +339,50 @@ fn layout_flow(
     let mut row_start_idx = out.len();
 
     for &cid in kids {
+        if doc.nodes[cid].tag() == Some("br") {
+            align_inline_row(&mut out[row_start_idx..], cx, cw, parent_style.text_align);
+            cur_y += row_h.max(parent_style.line_height);
+            inline_x = cx;
+            row_h = 0.0;
+            row_start_idx = out.len();
+            continue;
+        }
         let cst = &styles[cid];
-        let is_inline = matches!(cst.display, Display::Inline | Display::InlineBlock);
+        let is_abs = matches!(cst.position, Position::Absolute | Position::Fixed);
+        let is_inline = !is_abs && matches!(cst.display, Display::Inline | Display::InlineBlock);
 
         if is_inline {
-            // Skip whitespace-only text nodes between blocks
             if let NodeKind::Text(ref t) = doc.nodes[cid].kind {
                 if t.trim().is_empty() && inline_x == cx {
                     continue;
                 }
             }
             let remaining = (cx + cw - inline_x).max(1.0);
-            let mut lb = layout_node(doc, styles, cid, inline_x, cur_y, remaining, ah, vw, vh);
+            let mut lb = layout_node(doc, styles, images, cid, inline_x, cur_y, remaining, ah, cb, vw, vh);
             if inline_x > cx && inline_x + lb.rect.width > cx + cw + 1.0 {
-                // Wrap inline box onto next line
                 align_inline_row(&mut out[row_start_idx..], cx, cw, parent_style.text_align);
                 cur_y += row_h;
                 inline_x = cx;
                 row_h = 0.0;
                 row_start_idx = out.len();
-                lb = layout_node(doc, styles, cid, inline_x, cur_y, cw, ah, vw, vh);
+                lb = layout_node(doc, styles, images, cid, inline_x, cur_y, cw, ah, cb, vw, vh);
             }
             inline_x += lb.rect.width + cst.margin[3] + cst.margin[1] + 4.0;
             row_h = row_h.max(lb.rect.height + cst.margin[0] + cst.margin[2]);
             out.push(lb);
         } else {
-            if row_h > 0.0 {
+            if row_h > 0.0 && !is_abs {
                 align_inline_row(&mut out[row_start_idx..], cx, cw, parent_style.text_align);
                 cur_y += row_h;
                 inline_x = cx;
                 row_h = 0.0;
             }
-            let lb = layout_node(doc, styles, cid, cx, cur_y, cw, ah, vw, vh);
-            if !matches!(cst.position, Position::Absolute | Position::Fixed) {
+            let lb = layout_node(doc, styles, images, cid, cx, cur_y, cw, ah, cb, vw, vh);
+            if !is_abs {
                 cur_y += lb.rect.height + cst.margin[0] + cst.margin[2];
+                row_start_idx = out.len() + 1;
             }
             out.push(lb);
-            row_start_idx = out.len();
         }
     }
     if row_h > 0.0 {
@@ -355,12 +418,14 @@ fn align_inline_row(row: &mut [LayoutBox], cx: f32, cw: f32, align: TextAlign) {
 fn layout_flex(
     doc: &Document,
     styles: &[ComputedStyle],
+    images: &HashMap<String, SkImage>,
     kids: &[NodeId],
     st: &ComputedStyle,
     cx: f32,
     cy: f32,
     cw: f32,
     ah: f32,
+    cb: SkRect,
     vw: f32,
     vh: f32,
     out: &mut Vec<LayoutBox>,
@@ -376,21 +441,34 @@ fn layout_flex(
         return 0.0;
     }
 
-    let gap = st.gap;
     match st.flex_direction {
         FlexDirection::Column => {
+            let gap = st.row_gap.max(st.gap);
             let mut cur_y = cy;
             for (i, &cid) in elem_kids.iter().enumerate() {
-                let lb = layout_node(doc, styles, cid, cx, cur_y, cw, ah, vw, vh);
-                cur_y += lb.rect.height + styles[cid].margin[0] + styles[cid].margin[2];
-                if i + 1 < elem_kids.len() {
-                    cur_y += gap;
+                let mut lb = layout_node(doc, styles, images, cid, cx, cur_y, cw, ah, cb, vw, vh);
+                if !matches!(styles[cid].position, Position::Absolute | Position::Fixed) {
+                    if lb.rect.width < cw {
+                        let dx = match st.align_items {
+                            AlignItems::Center => (cx + (cw - lb.rect.width) * 0.5) - lb.rect.x,
+                            AlignItems::FlexEnd => (cx + cw - lb.rect.width) - lb.rect.x,
+                            _ => 0.0,
+                        };
+                        if dx.abs() > 0.5 {
+                            offset_layout_box(&mut lb, dx, 0.0);
+                        }
+                    }
+                    cur_y += lb.rect.height + styles[cid].margin[0] + styles[cid].margin[2];
+                    if i + 1 < elem_kids.len() {
+                        cur_y += gap;
+                    }
                 }
                 out.push(lb);
             }
             (cur_y - cy).max(0.0)
         }
         FlexDirection::Row => {
+            let gap = st.col_gap.max(st.gap);
             let total_gaps = gap * (elem_kids.len().saturating_sub(1)) as f32;
             let total_grow: f32 = elem_kids.iter().map(|&cid| styles[cid].flex_grow).sum();
             let mut natural = Vec::with_capacity(elem_kids.len());
@@ -400,7 +478,7 @@ fn layout_flex(
                 let w = match cst.width.resolve(cw) {
                     Some(w) => w,
                     None if cst.flex_grow > 0.0 => 0.0,
-                    None => estimate_intrinsic_width(doc, styles, cid, cw)
+                    None => estimate_intrinsic_width(doc, styles, images, cid, cw)
                         + cst.padding[1]
                         + cst.padding[3]
                         + cst.border_width[1]
@@ -420,7 +498,7 @@ fn layout_flex(
                 } else {
                     natural[i].min(cw)
                 };
-                let mut lb = layout_node(doc, styles, cid, cx, cy, item_w.max(1.0), ah, vw, vh);
+                let mut lb = layout_node(doc, styles, images, cid, cx, cy, item_w.max(1.0), ah, cb, vw, vh);
                 if cst.flex_grow > 0.0 {
                     lb.rect.width = item_w;
                 }
@@ -464,12 +542,14 @@ fn layout_flex(
 fn layout_grid(
     doc: &Document,
     styles: &[ComputedStyle],
+    images: &HashMap<String, SkImage>,
     kids: &[NodeId],
     st: &ComputedStyle,
     cx: f32,
     cy: f32,
     cw: f32,
     ah: f32,
+    cb: SkRect,
     vw: f32,
     vh: f32,
     out: &mut Vec<LayoutBox>,
@@ -480,8 +560,9 @@ fn layout_grid(
         .filter(|&cid| matches!(doc.nodes[cid].kind, NodeKind::Element { .. }))
         .collect();
     let cols = st.grid_cols.len().max(1);
-    let gap = st.gap;
-    let total_gaps = gap * (cols.saturating_sub(1)) as f32;
+    let cgap = st.col_gap.max(st.gap);
+    let rgap = st.row_gap.max(st.gap);
+    let total_gaps = cgap * (cols.saturating_sub(1)) as f32;
     let fixed_w: f32 = st
         .grid_cols
         .iter()
@@ -520,12 +601,12 @@ fn layout_grid(
         let mut row_h = 0.0f32;
         for (c_idx, &cid) in row.iter().enumerate() {
             let col_w = col_widths.get(c_idx).copied().unwrap_or(cw / cols as f32);
-            let lb = layout_node(doc, styles, cid, x, cur_y, col_w, ah, vw, vh);
+            let lb = layout_node(doc, styles, images, cid, x, cur_y, col_w, ah, cb, vw, vh);
             row_h = row_h.max(lb.rect.height);
-            x += col_w + gap;
+            x += col_w + cgap;
             out.push(lb);
         }
-        cur_y += row_h + gap;
+        cur_y += row_h + rgap;
     }
     (cur_y - cy).max(0.0)
 }
@@ -544,7 +625,13 @@ fn offset_layout_box(lb: &mut LayoutBox, dx: f32, dy: f32) {
     }
 }
 
-fn estimate_intrinsic_width(doc: &Document, styles: &[ComputedStyle], node_id: NodeId, max_w: f32) -> f32 {
+fn estimate_intrinsic_width(
+    doc: &Document,
+    styles: &[ComputedStyle],
+    images: &HashMap<String, SkImage>,
+    node_id: NodeId,
+    max_w: f32,
+) -> f32 {
     let st = &styles[node_id];
     let font = SkFont::new(st.font_size)
         .with_bold(st.font_bold)
@@ -552,9 +639,45 @@ fn estimate_intrinsic_width(doc: &Document, styles: &[ComputedStyle], node_id: N
     match &doc.nodes[node_id].kind {
         NodeKind::Text(t) => font.measure_text(&collapse_ws(t)).min(max_w),
         NodeKind::Element { tag, .. } if tag == "input" => 200.0,
+        NodeKind::Element { tag, .. } if tag == "img" => {
+            let attr_w = doc.nodes[node_id].attr("width").and_then(|s| s.parse::<f32>().ok());
+            let src = doc.nodes[node_id].attr("src").unwrap_or("");
+            let img_w = images.get(src).map(|img| img.width as f32);
+            attr_w.or(img_w).unwrap_or(0.0).min(max_w)
+        }
         NodeKind::Element { .. } => {
-            let text = collapse_ws(&doc.text_content(node_id));
-            font.measure_text(&text).min(max_w)
+            if st.display == Display::Flex && st.flex_direction == FlexDirection::Row {
+                let kids: Vec<NodeId> = doc.nodes[node_id]
+                    .children
+                    .iter()
+                    .copied()
+                    .filter(|&c| {
+                        styles[c].display != Display::None
+                            && !matches!(&doc.nodes[c].kind, NodeKind::Text(t) if t.trim().is_empty())
+                            && !matches!(doc.nodes[c].kind, NodeKind::Comment(_))
+                    })
+                    .collect();
+                let gap = st.col_gap.max(st.gap);
+                let mut sum = 0.0f32;
+                for (i, &c) in kids.iter().enumerate() {
+                    let cst = &styles[c];
+                    let cw = cst.width.resolve(max_w).unwrap_or_else(|| {
+                        estimate_intrinsic_width(doc, styles, images, c, max_w)
+                            + cst.padding[1]
+                            + cst.padding[3]
+                            + cst.border_width[1]
+                            + cst.border_width[3]
+                    });
+                    sum += cw + cst.margin[1] + cst.margin[3];
+                    if i + 1 < kids.len() {
+                        sum += gap;
+                    }
+                }
+                sum.min(max_w)
+            } else {
+                let text = collapse_ws(&doc.text_content(node_id));
+                font.measure_text(&text).min(max_w)
+            }
         }
         _ => 0.0,
     }

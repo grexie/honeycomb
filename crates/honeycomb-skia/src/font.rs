@@ -57,9 +57,16 @@ impl SkFont {
         self.size * (base + bold_extra)
     }
 
-    /// Measures the total width of a single line of text.
+    /// Measures the total width of a single line of text in logical CSS pixels.
     pub fn measure_text(&self, text: &str) -> f32 {
-        text.chars().map(|c| self.char_advance(c)).sum()
+        #[cfg(target_os = "macos")]
+        {
+            crate::macos_native::measure_text_coretext(text, *self)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            text.chars().map(|c| self.char_advance(c)).sum()
+        }
     }
 
     #[inline]

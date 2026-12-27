@@ -4,9 +4,10 @@ use crate::chrome::{draw_chrome, hit_test_chrome, ChromeAction, ChromeState, CHR
 use crate::net::{resolve_url, DefaultNetworkTransport, HttpRequest, NetworkTransport};
 use crate::security::{ContentSecurityPolicy, Origin};
 use honeycomb_blink::BlinkPage;
-use honeycomb_skia::SkSurface;
+use honeycomb_skia::{decode_image, SkSurface};
 use solid_ui::{
-    create_surface_backend, CursorIcon, InputEvent, InputKind, MouseButton, SurfaceBackend,
+    create_surface_backend, CursorIcon, InputEvent, InputKind, MouseButton, NativeChromeEvent,
+    NativeChromeState, SurfaceBackend,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -66,6 +67,10 @@ impl Tab {
 pub struct Browser {
     pub surface_backend: Arc<dyn SurfaceBackend>,
     pub window_id: u64,
+    pub logical_w: u32,
+    pub logical_h: u32,
+    pub scale_factor: f32,
+    pub uses_native_chrome: bool,
     pub surface: SkSurface,
     pub tabs: Vec<Tab>,
     pub active_tab: usize,
@@ -80,16 +85,33 @@ impl Browser {
     pub fn new(config: BrowserConfig) -> Result<Self, String> {
         let backend = create_surface_backend(config.headless);
         let window_id = backend.create_surface("Honeycomb", config.width, config.height)?;
-        let content_h = if config.show_chrome {
-            (config.height as f32 - CHROME_HEIGHT).max(64.0) as u32
+        let native_bar_h = if config.show_chrome && !config.headless {
+            backend.enable_native_chrome(window_id).unwrap_or(0)
         } else {
-            config.height
+            0
         };
-        let tab = Tab::new(config.width, content_h)?;
+        let uses_native_chrome = native_bar_h > 0;
+        let info = backend.surface_info(window_id)?;
+        let logical_w = info.width.max(1);
+        let logical_h = info.height.max(1);
+        let scale_factor = if info.scale_factor > 0.0 { info.scale_factor } else { 1.0 };
+        let phys_w = ((logical_w as f32) * scale_factor).round().max(1.0) as u32;
+        let phys_h = ((logical_h as f32) * scale_factor).round().max(1.0) as u32;
+
+        let content_h = if config.show_chrome && !uses_native_chrome {
+            (logical_h as f32 - CHROME_HEIGHT).max(64.0) as u32
+        } else {
+            logical_h
+        };
+        let tab = Tab::new(logical_w, content_h)?;
         let mut browser = Self {
             surface_backend: backend,
             window_id,
-            surface: SkSurface::new(config.width, config.height),
+            logical_w,
+            logical_h,
+            scale_factor,
+            uses_native_chrome,
+            surface: SkSurface::new(phys_w, phys_h),
             tabs: vec![tab],
             active_tab: 0,
             show_chrome: config.show_chrome,
@@ -114,19 +136,85 @@ impl Browser {
     }
 
     fn content_y_offset(&self) -> f32 {
-        if self.show_chrome { CHROME_HEIGHT } else { 0.0 }
+        if self.show_chrome && !self.uses_native_chrome { CHROME_HEIGHT } else { 0.0 }
     }
 
     fn content_height(&self) -> u32 {
-        if self.show_chrome {
-            (self.surface.height as f32 - CHROME_HEIGHT).max(64.0) as u32
+        if self.show_chrome && !self.uses_native_chrome {
+            (self.logical_h as f32 - CHROME_HEIGHT).max(64.0) as u32
         } else {
-            self.surface.height
+            self.logical_h
         }
     }
 
+    fn load_subresources(&mut self, base_url: &str) {
+        let origin = self.active().origin.clone();
+        // 1. Fetch external <link rel="stylesheet" href="...">
+        let css_hrefs = self.active().page.stylesheet_hrefs();
+        for href in css_hrefs.into_iter().take(12) {
+            let resolved = resolve_url(base_url, &href);
+            let req = HttpRequest {
+                method: "GET".into(),
+                url: resolved,
+                headers: Vec::new(),
+                body: Vec::new(),
+                initiator_origin: Some(origin.clone()),
+            };
+            if let Ok(resp) = self.transport.fetch(&req) {
+                if resp.status < 400 {
+                    self.active_mut().page.add_stylesheet(resp.body_text());
+                }
+            }
+        }
+        // 2. Fetch external <img src="..."> (PNG, JPEG, WebP, GIF decoded via ImageIO on macOS)
+        let img_srcs = self.active().page.image_srcs();
+        for src in img_srcs.into_iter().take(24) {
+            if src.ends_with(".svg") || src.contains(".svg?") {
+                continue;
+            }
+            let resolved = resolve_url(base_url, &src);
+            let req = HttpRequest {
+                method: "GET".into(),
+                url: resolved,
+                headers: Vec::new(),
+                body: Vec::new(),
+                initiator_origin: Some(origin.clone()),
+            };
+            if let Ok(resp) = self.transport.fetch(&req) {
+                if resp.status < 400 {
+                    if let Ok(img) = decode_image(&resp.body) {
+                        self.active_mut().page.register_image(src, img);
+                    }
+                }
+            }
+        }
+        self.active_mut().page.ensure_layout();
+    }
+
     pub fn goto(&mut self, raw_url: &str) -> Result<(), String> {
-        let url = normalize_input_url(raw_url);
+        let trimmed = raw_url.trim();
+        // Fast in-page fragment anchor scroll (#products, #download, etc.)
+        if let Some(frag) = trimmed.strip_prefix('#') {
+            self.active_mut().page.scroll_to_anchor(frag);
+            return self.render_and_present();
+        }
+        let url = normalize_input_url(trimmed);
+        // Same-document fragment navigation
+        let (base_no_frag, frag_opt) = match url.split_once('#') {
+            Some((b, f)) => (b, Some(f)),
+            None => (url.as_str(), None),
+        };
+        let cur_url = self.active().page.url();
+        let cur_no_frag = cur_url.split('#').next().unwrap_or(&cur_url);
+        if let Some(frag) = frag_opt {
+            if base_no_frag == cur_no_frag && !cur_no_frag.is_empty() && cur_no_frag != "about:blank" {
+                self.active_mut().page.scroll_to_anchor(frag);
+                self.address_text = url;
+                self.sync_native_chrome();
+                return self.render_and_present();
+            }
+        }
+
         let req = HttpRequest {
             method: "GET".to_string(),
             url: url.clone(),
@@ -156,9 +244,14 @@ impl Browser {
             tab.history.push(final_url.clone());
             tab.history_idx = tab.history.len() - 1;
         }
+        self.load_subresources(&final_url);
+        if let Some(frag) = frag_opt {
+            self.active_mut().page.scroll_to_anchor(frag);
+        }
         self.address_text = final_url;
         self.address_focused = false;
         self.sync_window_title();
+        self.sync_native_chrome();
         self.render_and_present()
     }
 
@@ -218,13 +311,15 @@ impl Browser {
         tab.page
             .load_html(&html, &final_url)
             .map_err(|e| e.to_string())?;
+        self.load_subresources(&final_url);
         self.address_text = final_url;
         self.sync_window_title();
+        self.sync_native_chrome();
         self.render_and_present()
     }
 
     pub fn new_tab(&mut self, url: &str) -> Result<(), String> {
-        let tab = Tab::new(self.surface.width, self.content_height())?;
+        let tab = Tab::new(self.logical_w, self.content_height())?;
         self.tabs.push(tab);
         self.active_tab = self.tabs.len() - 1;
         self.goto(url)
@@ -247,10 +342,14 @@ impl Browser {
     }
 
     pub fn resize(&mut self, width: u32, height: u32) -> Result<(), String> {
-        self.surface.resize(width, height);
+        self.logical_w = width.max(1);
+        self.logical_h = height.max(1);
+        let phys_w = ((self.logical_w as f32) * self.scale_factor).round().max(1.0) as u32;
+        let phys_h = ((self.logical_h as f32) * self.scale_factor).round().max(1.0) as u32;
+        self.surface.resize(phys_w, phys_h);
         let ch = self.content_height();
         for tab in &mut self.tabs {
-            tab.page.resize(width, ch);
+            tab.page.resize(self.logical_w, ch);
         }
         self.render_and_present()
     }
@@ -288,7 +387,8 @@ impl Browser {
 
     pub fn render_and_present(&mut self) -> Result<(), String> {
         let y_off = self.content_y_offset();
-        if self.show_chrome {
+        let scale = self.scale_factor;
+        if self.show_chrome && !self.uses_native_chrome {
             let tab_meta: Vec<(String, bool)> = self
                 .tabs
                 .iter()
@@ -302,15 +402,18 @@ impl Browser {
                 can_go_back: self.active().can_go_back(),
                 can_go_forward: self.active().can_go_forward(),
                 is_secure: self.active().origin.is_secure_context(),
-                width: self.surface.width as f32,
+                width: self.logical_w as f32,
             };
             let mut canvas = self.surface.canvas();
+            if scale != 1.0 {
+                canvas.scale(scale, scale);
+            }
             draw_chrome(&mut canvas, &state);
         }
         let active_idx = self.active_tab;
         self.tabs[active_idx]
             .page
-            .render_into(&mut self.surface, y_off);
+            .render_into(&mut self.surface, y_off, scale);
         self.surface_backend.present_rgba(
             self.window_id,
             self.surface.width,
@@ -334,10 +437,24 @@ impl Browser {
         let page_title = self.active().page.title();
         let full = if page_title.is_empty() {
             "Honeycomb".to_string()
+        } else if page_title.ends_with("Honeycomb") {
+            page_title
         } else {
             format!("{page_title} — Honeycomb")
         };
         let _ = self.surface_backend.set_title(self.window_id, &full);
+    }
+
+    fn sync_native_chrome(&self) {
+        if self.uses_native_chrome {
+            let state = NativeChromeState {
+                url: self.address_text.clone(),
+                can_go_back: self.active().can_go_back(),
+                can_go_forward: self.active().can_go_forward(),
+                tab_count: self.tabs.len(),
+            };
+            let _ = self.surface_backend.update_native_chrome(self.window_id, &state);
+        }
     }
 
     pub fn handle_input(&mut self, ev: InputEvent) {
@@ -345,6 +462,9 @@ impl Browser {
         match ev.kind {
             InputKind::Close => self.running = false,
             InputKind::Resize => {
+                if ev.scale_factor > 0.0 {
+                    self.scale_factor = ev.scale_factor;
+                }
                 let _ = self.resize(ev.width, ev.height);
             }
             InputKind::PointerMove => {
@@ -366,8 +486,8 @@ impl Browser {
                 }
             }
             InputKind::PointerDown if ev.button == Some(MouseButton::Left) => {
-                if self.show_chrome && ev.y < y_off {
-                    match hit_test_chrome(ev.x, ev.y, self.tabs.len(), self.surface.width as f32) {
+                if self.show_chrome && !self.uses_native_chrome && ev.y < y_off {
+                    match hit_test_chrome(ev.x, ev.y, self.tabs.len(), self.logical_w as f32) {
                         ChromeAction::Back => {
                             let _ = self.back();
                         }
@@ -462,6 +582,25 @@ impl Browser {
     /// Runs the native `solid-ui` interactive desktop event loop until the window closes.
     pub fn run_event_loop(&mut self) -> Result<(), String> {
         while self.running && self.surface_backend.pump_events() {
+            while let Ok(Some(cev)) = self.surface_backend.poll_chrome_event(self.window_id) {
+                match cev {
+                    NativeChromeEvent::Navigate(url) => {
+                        let _ = self.goto(&url);
+                    }
+                    NativeChromeEvent::Back => {
+                        let _ = self.back();
+                    }
+                    NativeChromeEvent::Forward => {
+                        let _ = self.forward();
+                    }
+                    NativeChromeEvent::Reload => {
+                        let _ = self.reload();
+                    }
+                    NativeChromeEvent::NewTab => {
+                        let _ = self.new_tab("honeycomb://newtab");
+                    }
+                }
+            }
             while let Ok(Some(ev)) = self.surface_backend.poll_input(self.window_id) {
                 self.handle_input(ev);
             }

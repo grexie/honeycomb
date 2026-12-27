@@ -3,6 +3,8 @@
 pub mod canvas;
 pub mod color;
 pub mod font;
+#[cfg(target_os = "macos")]
+pub mod macos_native;
 pub mod paint;
 pub mod path;
 pub mod png;
@@ -13,6 +15,19 @@ pub use font::SkFont;
 pub use paint::{GradientStop, PaintStyle, SkPaint, SkShader};
 pub use path::SkPath;
 pub use png::{decode_png_rgba, encode_png_rgba};
+
+/// Decodes PNG, JPEG, WebP, GIF, or HEIC bytes into an [`SkImage`] (hardware ImageIO on macOS,
+/// pure-Rust PNG decoder on WASI / other targets).
+pub fn decode_image(bytes: &[u8]) -> Result<SkImage, String> {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok((w, h, rgba)) = macos_native::decode_image_imageio(bytes) {
+            return Ok(SkImage { width: w, height: h, rgba });
+        }
+    }
+    let (w, h, rgba) = decode_png_rgba(bytes)?;
+    Ok(SkImage { width: w, height: h, rgba })
+}
 
 #[cfg(test)]
 mod tests {

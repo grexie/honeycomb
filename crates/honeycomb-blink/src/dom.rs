@@ -433,23 +433,15 @@ impl Document {
                 b'*' => i += 1,
                 b'#' => {
                     i += 1;
-                    let start = i;
-                    while i < bytes.len() && !matches!(bytes[i], b'.' | b'#' | b'[' | b':') {
-                        i += 1;
-                    }
-                    let want = &sel[start..i];
-                    if el.id_attr() != Some(want) {
+                    let want = read_css_ident(sel, &mut i);
+                    if el.id_attr() != Some(want.as_str()) {
                         return false;
                     }
                 }
                 b'.' => {
                     i += 1;
-                    let start = i;
-                    while i < bytes.len() && !matches!(bytes[i], b'.' | b'#' | b'[' | b':') {
-                        i += 1;
-                    }
-                    let want = &sel[start..i];
-                    if !el.has_class(want) {
+                    let want = read_css_ident(sel, &mut i);
+                    if !el.has_class(&want) {
                         return false;
                     }
                 }
@@ -470,7 +462,6 @@ impl Document {
                 b':' => {
                     i += 1;
                     if i < bytes.len() && bytes[i] == b':' {
-                        // Pseudo-element like ::before — ignore for element match
                         return false;
                     }
                     let start = i;
@@ -495,12 +486,8 @@ impl Document {
                     }
                 }
                 _ => {
-                    let start = i;
-                    while i < bytes.len() && !matches!(bytes[i], b'.' | b'#' | b'[' | b':') {
-                        i += 1;
-                    }
-                    let want = &sel[start..i];
-                    if !tag.eq_ignore_ascii_case(want) {
+                    let want = read_css_ident(sel, &mut i);
+                    if !tag.eq_ignore_ascii_case(&want) {
                         return false;
                     }
                 }
@@ -509,14 +496,43 @@ impl Document {
         true
     }
 
+    fn element_index_in_parent(&self, node: NodeId) -> usize {
+        let Some(p) = self.nodes[node].parent else { return 1 };
+        let mut idx = 0usize;
+        for &c in &self.nodes[p].children {
+            if matches!(self.nodes[c].kind, NodeKind::Element { .. }) {
+                idx += 1;
+                if c == node {
+                    return idx;
+                }
+            }
+        }
+        1
+    }
+
     fn matches_pseudo(&self, node: NodeId, pseudo: &str) -> bool {
         if let Some(inner) = pseudo.strip_prefix("not(").and_then(|s| s.strip_suffix(')')) {
-            return !self.matches_compound(node, inner.trim());
+            return !self.matches_selector_list(node, inner.trim());
+        }
+        if let Some(inner) = pseudo
+            .strip_prefix("is(")
+            .or_else(|| pseudo.strip_prefix("where("))
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            return self.matches_selector_list(node, inner.trim());
+        }
+        if let Some(inner) = pseudo.strip_prefix("nth-child(").and_then(|s| s.strip_suffix(')')) {
+            let idx = self.element_index_in_parent(node);
+            return match inner.trim() {
+                "odd" | "2n+1" => idx % 2 == 1,
+                "even" | "2n" => idx % 2 == 0,
+                n => n.parse::<usize>().map(|k| k == idx).unwrap_or(false),
+            };
         }
         match pseudo {
             "hover" => self.hovered_node == Some(node),
-            "focus" => self.focused_node == Some(node),
-            "root" => self.nodes[node].tag() == Some("html"),
+            "focus" | "focus-visible" => self.focused_node == Some(node),
+            "root" | "host" => self.nodes[node].tag() == Some("html"),
             "first-child" => self.prev_element_sibling(node).is_none(),
             "last-child" => {
                 if let Some(p) = self.nodes[node].parent {
@@ -605,6 +621,26 @@ pub fn is_void_tag(tag: &str) -> bool {
             | "track"
             | "wbr"
     )
+}
+
+fn read_css_ident(sel: &str, i: &mut usize) -> String {
+    let bytes = sel.as_bytes();
+    let mut out = String::new();
+    while *i < bytes.len() {
+        let b = bytes[*i];
+        if b == b'\\' && *i + 1 < bytes.len() {
+            *i += 1;
+            out.push(bytes[*i] as char);
+            *i += 1;
+        } else if matches!(b, b'.' | b'#' | b'[' | b':') {
+            break;
+        } else {
+            let ch = sel[*i..].chars().next().unwrap();
+            out.push(ch);
+            *i += ch.len_utf8();
+        }
+    }
+    out
 }
 
 fn match_attr_expr(el: &DomNode, expr: &str) -> bool {

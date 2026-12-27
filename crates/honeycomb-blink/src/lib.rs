@@ -13,9 +13,10 @@ use dom::{Document, NodeId};
 use html::parse_html;
 use layout::{build_layout, LayoutBox};
 use paint::paint_layout;
-use honeycomb_skia::{SkColor, SkSurface};
+use honeycomb_skia::{SkColor, SkImage, SkSurface};
 use solid_v8::{Isolate, IsolateConfig, V8Error};
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 /// Complete Blink Web Page engine combining HTML5, CSS3, DOM, `solid-v8`, LayoutNG, and Skia Paint.
@@ -23,6 +24,8 @@ pub struct BlinkPage {
     pub doc: Rc<RefCell<Document>>,
     pub events: Rc<RefCell<EventRegistry>>,
     pub isolate: Isolate,
+    pub external_stylesheets: Vec<String>,
+    pub images: HashMap<String, SkImage>,
     pub styles: Vec<ComputedStyle>,
     pub layout_tree: Option<LayoutBox>,
     pub viewport_w: u32,
@@ -40,12 +43,60 @@ impl BlinkPage {
             doc,
             events,
             isolate,
+            external_stylesheets: Vec::new(),
+            images: HashMap::new(),
             styles: Vec::new(),
             layout_tree: None,
             viewport_w: width.max(1),
             viewport_h: height.max(1),
             scroll_y: 0.0,
         })
+    }
+
+    pub fn add_stylesheet(&mut self, css: String) {
+        self.external_stylesheets.push(css);
+        self.doc.borrow_mut().dirty = true;
+    }
+
+    pub fn register_image(&mut self, src: String, image: SkImage) {
+        self.images.insert(src, image);
+        self.doc.borrow_mut().dirty = true;
+    }
+
+    pub fn stylesheet_hrefs(&self) -> Vec<String> {
+        self.doc
+            .borrow()
+            .nodes
+            .iter()
+            .filter(|n| {
+                n.tag() == Some("link")
+                    && n.attr("rel")
+                        .map(|r| r.eq_ignore_ascii_case("stylesheet"))
+                        .unwrap_or(false)
+            })
+            .filter_map(|n| n.attr("href").map(|s| s.to_string()))
+            .collect()
+    }
+
+    pub fn image_srcs(&self) -> Vec<String> {
+        self.doc
+            .borrow()
+            .nodes
+            .iter()
+            .filter(|n| n.tag() == Some("img"))
+            .filter_map(|n| n.attr("src").map(|s| s.to_string()))
+            .collect()
+    }
+
+    pub fn scroll_to_anchor(&mut self, fragment: &str) {
+        self.ensure_layout();
+        let target_id = fragment.trim_start_matches('#');
+        let nid = self.doc.borrow().get_element_by_id(target_id);
+        if let (Some(nid), Some(ref tree)) = (nid, &self.layout_tree) {
+            if let Some(r) = tree.find_rect(nid) {
+                self.scroll_y = r.y.max(0.0);
+            }
+        }
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -81,6 +132,8 @@ impl BlinkPage {
             self.events.clone(),
             (self.viewport_w, self.viewport_h),
         )?;
+        self.external_stylesheets.clear();
+        self.images.clear();
         self.scroll_y = 0.0;
 
         for (idx, code) in scripts.iter().enumerate() {
@@ -102,15 +155,15 @@ impl BlinkPage {
             let doc_ref = self.doc.borrow();
             let vw = self.viewport_w as f32;
             let vh = self.viewport_h as f32;
-            self.styles = compute_styles(&doc_ref, vw, vh);
-            self.layout_tree = Some(build_layout(&doc_ref, &self.styles, vw, vh));
+            self.styles = compute_styles(&doc_ref, &self.external_stylesheets, vw, vh);
+            self.layout_tree = Some(build_layout(&doc_ref, &self.styles, &self.images, vw, vh));
             drop(doc_ref);
             self.doc.borrow_mut().dirty = false;
         }
     }
 
-    /// Renders the current page into `surface` starting at `y_offset` (e.g. below browser chrome).
-    pub fn render_into(&mut self, surface: &mut SkSurface, y_offset: f32) {
+    /// Renders the current page into `surface` at logical `y_offset` and HiDPI `scale_factor`.
+    pub fn render_into(&mut self, surface: &mut SkSurface, y_offset: f32, scale_factor: f32) {
         self.ensure_layout();
         let Some(ref tree) = self.layout_tree else { return };
         let doc_ref = self.doc.borrow();
@@ -120,9 +173,12 @@ impl BlinkPage {
             .map(|s| s.background_color)
             .filter(|c| c.a > 0)
             .unwrap_or(SkColor::WHITE);
-        let pic = paint_layout(&doc_ref, &self.styles, tree, self.scroll_y);
+        let pic = paint_layout(&doc_ref, &self.styles, &self.images, tree, self.scroll_y);
         let mut canvas = surface.canvas();
         canvas.save();
+        if scale_factor != 1.0 {
+            canvas.scale(scale_factor, scale_factor);
+        }
         canvas.clip_rect(honeycomb_skia::SkRect::from_xywh(
             0.0,
             y_offset,
@@ -140,7 +196,7 @@ impl BlinkPage {
 
     pub fn render_surface(&mut self) -> SkSurface {
         let mut surface = SkSurface::new(self.viewport_w, self.viewport_h);
-        self.render_into(&mut surface, 0.0);
+        self.render_into(&mut surface, 0.0, 1.0);
         surface
     }
 

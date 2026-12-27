@@ -1,15 +1,17 @@
 //! Blink Paint Layer -> Skia `SkPicture` Display List Generation.
 
-use crate::css::ComputedStyle;
+use crate::css::{ComputedStyle, ObjectFit};
 use crate::dom::{Document, NodeKind};
 use crate::layout::LayoutBox;
 use honeycomb_skia::{
-    DrawCmd, SkColor, SkFont, SkPaint, SkPicture, SkPoint, SkRRect, SkRect, SkShader,
+    DrawCmd, SkColor, SkFont, SkImage, SkPaint, SkPicture, SkPoint, SkRRect, SkRect, SkShader,
 };
+use std::collections::HashMap;
 
 pub fn paint_layout(
     doc: &Document,
     styles: &[ComputedStyle],
+    images: &HashMap<String, SkImage>,
     root: &LayoutBox,
     scroll_y: f32,
 ) -> SkPicture {
@@ -18,13 +20,22 @@ pub fn paint_layout(
     if scroll_y != 0.0 {
         pic.push(DrawCmd::Translate(0.0, -scroll_y));
     }
-    paint_box(doc, styles, root, &mut pic);
+    paint_box(doc, styles, images, root, &mut pic);
     pic.push(DrawCmd::Restore);
     pic
 }
 
-fn paint_box(doc: &Document, styles: &[ComputedStyle], lb: &LayoutBox, pic: &mut SkPicture) {
+fn paint_box(
+    doc: &Document,
+    styles: &[ComputedStyle],
+    images: &HashMap<String, SkImage>,
+    lb: &LayoutBox,
+    pic: &mut SkPicture,
+) {
     let st = &styles[lb.node_id];
+    if st.visibility_hidden || st.opacity <= 0.005 {
+        return;
+    }
     let r = lb.rect;
     let rr = SkRRect::from_rect_xy(r, st.border_radius, st.border_radius);
 
@@ -58,17 +69,43 @@ fn paint_box(doc: &Document, styles: &[ComputedStyle], lb: &LayoutBox, pic: &mut
         pic.push(DrawCmd::RRect(rr, paint));
     }
 
-    // 3. Borders
-    let bw = st.border_width[0]
-        .max(st.border_width[1])
-        .max(st.border_width[2])
-        .max(st.border_width[3]);
-    if bw > 0.0 {
-        let paint = SkPaint::stroke(st.border_color.mul_alpha(st.opacity), bw);
-        pic.push(DrawCmd::RRect(rr, paint));
+    // 3. Per-side borders (or uniform rounded border)
+    let [bt, br, bb, bl] = st.border_width;
+    let bcol = st.border_color.mul_alpha(st.opacity);
+    if bt > 0.0 && bt == br && br == bb && bb == bl {
+        pic.push(DrawCmd::RRect(rr, SkPaint::stroke(bcol, bt)));
+    } else {
+        if bt > 0.0 {
+            pic.push(DrawCmd::Rect(SkRect::from_xywh(r.x, r.y, r.width, bt), SkPaint::fill(bcol)));
+        }
+        if bb > 0.0 {
+            pic.push(DrawCmd::Rect(SkRect::from_xywh(r.x, r.bottom() - bb, r.width, bb), SkPaint::fill(bcol)));
+        }
+        if bl > 0.0 {
+            pic.push(DrawCmd::Rect(SkRect::from_xywh(r.x, r.y, bl, r.height), SkPaint::fill(bcol)));
+        }
+        if br > 0.0 {
+            pic.push(DrawCmd::Rect(SkRect::from_xywh(r.right() - br, r.y, br, r.height), SkPaint::fill(bcol)));
+        }
     }
 
-    // 4. Focus ring on focused interactive elements
+    // 4. <img> element rasterization
+    if let NodeKind::Element { tag, .. } = &doc.nodes[lb.node_id].kind {
+        if tag == "img" {
+            if let Some(src) = doc.nodes[lb.node_id].attr("src") {
+                if let Some(img) = images.get(src) {
+                    let dest = compute_image_dest(lb.content_rect, img.width as f32, img.height as f32, st.object_fit);
+                    pic.push(DrawCmd::Image {
+                        image: img.clone(),
+                        dest,
+                        radius: st.border_radius,
+                    });
+                }
+            }
+        }
+    }
+
+    // 5. Focus ring
     if doc.focused_node == Some(lb.node_id) {
         let focus_r = SkRect::from_xywh(r.x - 1.0, r.y - 1.0, r.width + 2.0, r.height + 2.0);
         pic.push(DrawCmd::RRect(
@@ -77,7 +114,7 @@ fn paint_box(doc: &Document, styles: &[ComputedStyle], lb: &LayoutBox, pic: &mut
         ));
     }
 
-    // 5. Text lines
+    // 6. Text lines
     if !lb.text_lines.is_empty() {
         let font = SkFont::new(st.font_size)
             .with_bold(st.font_bold)
@@ -98,7 +135,7 @@ fn paint_box(doc: &Document, styles: &[ComputedStyle], lb: &LayoutBox, pic: &mut
                 color,
             });
             if st.underline {
-                let uy = line.y + st.font_size * 0.92;
+                let uy = line.y + st.font_size * 1.08;
                 pic.push(DrawCmd::Line(
                     SkPoint::new(line.x, uy),
                     SkPoint::new(line.x + line.width, uy),
@@ -108,15 +145,34 @@ fn paint_box(doc: &Document, styles: &[ComputedStyle], lb: &LayoutBox, pic: &mut
         }
     }
 
-    // 6. Children (clipped when overflow: hidden)
+    // 7. Children (clipped when overflow: hidden)
     if st.overflow_hidden {
         pic.push(DrawCmd::Save);
         pic.push(DrawCmd::ClipRect(lb.content_rect));
     }
     for child in &lb.children {
-        paint_box(doc, styles, child, pic);
+        paint_box(doc, styles, images, child, pic);
     }
     if st.overflow_hidden {
         pic.push(DrawCmd::Restore);
     }
+}
+
+fn compute_image_dest(box_r: SkRect, iw: f32, ih: f32, fit: ObjectFit) -> SkRect {
+    if iw <= 0.0 || ih <= 0.0 || box_r.is_empty() || fit == ObjectFit::Fill {
+        return box_r;
+    }
+    let scale = match fit {
+        ObjectFit::Contain => (box_r.width / iw).min(box_r.height / ih),
+        ObjectFit::Cover => (box_r.width / iw).max(box_r.height / ih),
+        ObjectFit::Fill => 1.0,
+    };
+    let dw = iw * scale;
+    let dh = ih * scale;
+    SkRect::from_xywh(
+        box_r.x + (box_r.width - dw) * 0.5,
+        box_r.y + (box_r.height - dh) * 0.5,
+        dw,
+        dh,
+    )
 }

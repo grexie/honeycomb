@@ -36,6 +36,7 @@ pub enum DrawCmd {
     Image {
         image: SkImage,
         dest: SkRect,
+        radius: f32,
     },
     BoxShadow {
         rrect: SkRRect,
@@ -82,7 +83,7 @@ impl SkPicture {
                     font,
                     color,
                 } => canvas.draw_text(text, *x, *y, *font, *color),
-                DrawCmd::Image { image, dest } => canvas.draw_image(image, *dest),
+                DrawCmd::Image { image, dest, radius } => canvas.draw_image_rounded(image, *dest, *radius),
                 DrawCmd::BoxShadow {
                     rrect,
                     dx,
@@ -471,6 +472,62 @@ impl<'a> SkCanvas<'a> {
     }
 
     pub fn draw_text(&mut self, text: &str, x: f32, y: f32, font: SkFont, color: SkColor) {
+        #[cfg(target_os = "macos")]
+        {
+            let scale = self.matrix.sx.abs().clamp(1.0, 4.0);
+            if let Some((bw, bh, pad, buf)) =
+                crate::macos_native::rasterize_text_coretext(text, font, color, scale)
+            {
+                let origin = self.matrix.map_point(SkPoint::new(x, y));
+                let dst_x0 = (origin.x - pad).round() as i32;
+                let dst_y0 = (origin.y - pad * 0.5).round() as i32;
+                let surf_w = self.surface.width as i32;
+                let surf_h = self.surface.height as i32;
+                for sy in 0..bh as i32 {
+                    let py = dst_y0 + sy;
+                    if py < 0 || py >= surf_h {
+                        continue;
+                    }
+                    let fy = py as f32 + 0.5;
+                    if fy < self.clip.y || fy > self.clip.bottom() {
+                        continue;
+                    }
+                    let src_row = (sy as usize) * (bw as usize) * 4;
+                    let dst_row = (py as usize) * (surf_w as usize) * 4;
+                    for sx in 0..bw as i32 {
+                        let px = dst_x0 + sx;
+                        if px < 0 || px >= surf_w {
+                            continue;
+                        }
+                        let fx = px as f32 + 0.5;
+                        if fx < self.clip.x || fx > self.clip.right() {
+                            continue;
+                        }
+                        let soff = src_row + (sx as usize) * 4;
+                        let sa = buf[soff + 3];
+                        if sa == 0 {
+                            continue;
+                        }
+                        let doff = dst_row + (px as usize) * 4;
+                        let dst = &mut self.surface.pixels[doff..doff + 4];
+                        if sa == 255 {
+                            dst[0] = buf[soff];
+                            dst[1] = buf[soff + 1];
+                            dst[2] = buf[soff + 2];
+                            dst[3] = 255;
+                        } else {
+                            // CoreGraphics output is premultiplied RGBA
+                            let inv = 255u16 - sa as u16;
+                            dst[0] = (buf[soff] as u16 + (dst[0] as u16 * inv + 127) / 255).min(255) as u8;
+                            dst[1] = (buf[soff + 1] as u16 + (dst[1] as u16 * inv + 127) / 255).min(255) as u8;
+                            dst[2] = (buf[soff + 2] as u16 + (dst[2] as u16 * inv + 127) / 255).min(255) as u8;
+                            dst[3] = (sa as u16 + (dst[3] as u16 * inv + 127) / 255).min(255) as u8;
+                        }
+                    }
+                }
+                return;
+            }
+        }
         let mut cursor_x = x;
         let glyph_h = (font.size * 0.78).max(7.0);
         let glyph_w = (font.size * 0.52).max(5.0);
@@ -522,6 +579,10 @@ impl<'a> SkCanvas<'a> {
     }
 
     pub fn draw_image(&mut self, image: &SkImage, dest: SkRect) {
+        self.draw_image_rounded(image, dest, 0.0);
+    }
+
+    pub fn draw_image_rounded(&mut self, image: &SkImage, dest: SkRect, radius: f32) {
         if image.width == 0 || image.height == 0 || dest.is_empty() {
             return;
         }
@@ -530,15 +591,35 @@ impl<'a> SkCanvas<'a> {
         if vis.is_empty() {
             return;
         }
+        let rad = (radius * self.matrix.sx.abs()).min(r.width * 0.5).min(r.height * 0.5);
+        let cx = r.x + r.width * 0.5;
+        let cy = r.y + r.height * 0.5;
+        let hx = r.width * 0.5 - rad;
+        let hy = r.height * 0.5 - rad;
         let x0 = vis.x.floor().max(0.0) as i32;
         let y0 = vis.y.floor().max(0.0) as i32;
         let x1 = vis.right().ceil().min(self.surface.width as f32) as i32;
         let y1 = vis.bottom().ceil().min(self.surface.height as f32) as i32;
         for y in y0..y1 {
-            let v = ((y as f32 - r.y) / r.height).clamp(0.0, 0.9999);
+            let py = y as f32 + 0.5;
+            let qy = (py - cy).abs() - hy;
+            let v = ((py - r.y) / r.height).clamp(0.0, 0.9999);
             let sy = (v * image.height as f32) as usize;
             for x in x0..x1 {
-                let u = ((x as f32 - r.x) / r.width).clamp(0.0, 0.9999);
+                let px = x as f32 + 0.5;
+                let cov = if rad > 0.5 {
+                    let qx = (px - cx).abs() - hx;
+                    let dist = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt()
+                        + qx.max(qy).min(0.0)
+                        - rad;
+                    (0.5 - dist).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                if cov <= 0.001 {
+                    continue;
+                }
+                let u = ((px - r.x) / r.width).clamp(0.0, 0.9999);
                 let sx = (u * image.width as f32) as usize;
                 let off = (sy * image.width as usize + sx) * 4;
                 if off + 4 <= image.rgba.len() {
@@ -548,7 +629,7 @@ impl<'a> SkCanvas<'a> {
                         image.rgba[off + 2],
                         image.rgba[off + 3],
                     );
-                    self.blend_pixel(x, y, c, 1.0, BlendMode::SrcOver);
+                    self.blend_pixel(x, y, c, cov, BlendMode::SrcOver);
                 }
             }
         }
