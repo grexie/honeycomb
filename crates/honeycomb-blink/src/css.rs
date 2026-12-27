@@ -191,6 +191,10 @@ pub struct ComputedStyle {
     pub bottom: Length,
     pub overflow_hidden: bool,
     pub object_fit: ObjectFit,
+    pub mask_image: Option<String>,
+    pub rotate_deg: f32,
+    pub translate_y_offscreen: bool,
+    pub clip_hidden: bool,
     pub cursor_pointer: bool,
     pub z_index: i32,
     pub custom_vars: HashMap<String, String>,
@@ -243,6 +247,10 @@ impl Default for ComputedStyle {
             bottom: Length::Auto,
             overflow_hidden: false,
             object_fit: ObjectFit::Fill,
+            mask_image: None,
+            rotate_deg: 0.0,
+            translate_y_offscreen: false,
+            clip_hidden: false,
             cursor_pointer: false,
             z_index: 0,
             custom_vars: HashMap::new(),
@@ -798,6 +806,39 @@ fn apply_declaration(
                 st.box_shadow = parse_box_shadow(v, st.font_size, vw, vh, st.color);
             }
         }
+        "mask" | "-webkit-mask" | "mask-image" | "-webkit-mask-image" => {
+            if let Some(u) = extract_css_url(v) {
+                st.mask_image = Some(u);
+            }
+        }
+        "rotate" => {
+            if let Some(d) = v.strip_suffix("deg").and_then(|n| n.trim().parse::<f32>().ok()) {
+                st.rotate_deg = d;
+            }
+        }
+        "transform" => {
+            if v == "none" {
+                st.rotate_deg = 0.0;
+                st.translate_y_offscreen = false;
+            } else {
+                if let Some(idx) = v.find("rotate(") {
+                    if let Some(end) = v[idx + 7..].find(')') {
+                        let inner = v[idx + 7..idx + 7 + end].trim();
+                        if let Some(d) = inner.strip_suffix("deg").and_then(|n| n.parse::<f32>().ok()) {
+                            st.rotate_deg = d;
+                        }
+                    }
+                }
+                if v.contains("translateY(-") || v.contains("translateY(calc(-") {
+                    st.translate_y_offscreen = true;
+                }
+            }
+        }
+        "clip-path" => {
+            if v.contains("inset(50%)") {
+                st.clip_hidden = true;
+            }
+        }
         "color" => {
             if v == "inherit" {
                 if let Some(p) = parent {
@@ -1202,6 +1243,15 @@ fn parse_linear_gradient(v: &str, cur_color: SkColor) -> Option<LinearGradientSp
                 .map(|p| (p / 100.0).clamp(0.0, 1.0));
             let off = explicit_off.unwrap_or(i as f32 / (color_parts.len() - 1) as f32);
             stops.push(GradientStop { offset: off, color: c });
+            // Support CSS Images Level 4 double-position color stops (e.g. `#0000 24% 71%`)
+            if let Some(second_off) = toks
+                .get(2)
+                .and_then(|p| p.strip_suffix('%'))
+                .and_then(|n| n.parse::<f32>().ok())
+                .map(|p| (p / 100.0).clamp(0.0, 1.0))
+            {
+                stops.push(GradientStop { offset: second_off, color: c });
+            }
         }
     }
     if stops.len() >= 2 {
@@ -1211,10 +1261,58 @@ fn parse_linear_gradient(v: &str, cur_color: SkColor) -> Option<LinearGradientSp
     }
 }
 
+pub fn extract_css_url(v: &str) -> Option<String> {
+    let idx = v.find("url(")?;
+    let rest = &v[idx + 4..];
+    let end = rest.find(')')?;
+    let inner = rest[..end].trim().trim_matches(|c| c == '"' || c == '\'');
+    if inner.is_empty() {
+        None
+    } else {
+        Some(inner.to_string())
+    }
+}
+
 pub fn parse_color(raw: &str, current_color: SkColor) -> Option<SkColor> {
     let s = raw.trim().to_ascii_lowercase();
     if s == "currentcolor" {
         return Some(current_color);
+    }
+    if let Some(inner) = s.strip_prefix("color-mix(").and_then(|x| x.strip_suffix(')')) {
+        let parts = split_top_level(inner, ',');
+        if parts.len() >= 3 {
+            let c1_toks = split_css_values(parts[1].trim());
+            let c2_toks = split_css_values(parts[2].trim());
+            if let (Some(c1), Some(c2)) = (
+                c1_toks.first().and_then(|t| parse_color(t, current_color)),
+                c2_toks.first().and_then(|t| parse_color(t, current_color)),
+            ) {
+                let p1 = c1_toks
+                    .get(1)
+                    .and_then(|p| p.strip_suffix('%'))
+                    .and_then(|n| n.parse::<f32>().ok())
+                    .map(|p| (p / 100.0).clamp(0.0, 1.0))
+                    .unwrap_or(0.5);
+                let p2 = 1.0 - p1;
+                let a = ((c1.a as f32 * p1 + c2.a as f32 * p2).round() as u8).clamp(0, 255);
+                let r = if c2.a == 0 {
+                    c1.r
+                } else {
+                    (c1.r as f32 * p1 + c2.r as f32 * p2).round() as u8
+                };
+                let g = if c2.a == 0 {
+                    c1.g
+                } else {
+                    (c1.g as f32 * p1 + c2.g as f32 * p2).round() as u8
+                };
+                let b = if c2.a == 0 {
+                    c1.b
+                } else {
+                    (c1.b as f32 * p1 + c2.b as f32 * p2).round() as u8
+                };
+                return Some(SkColor::rgba(r, g, b, a));
+            }
+        }
     }
     if let Some(hex) = s.strip_prefix('#') {
         return match hex.len() {

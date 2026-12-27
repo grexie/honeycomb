@@ -166,12 +166,12 @@ impl Browser {
                 }
             }
         }
-        // 2. Fetch external <img src="..."> (PNG, JPEG, WebP, GIF decoded via ImageIO on macOS)
+        // Compute styles once so CSS `mask: url(...)` URLs are discovered alongside `<img src>`
+        self.active_mut().page.ensure_layout();
+
+        // 2. Fetch external <img src="..."> & CSS mask URLs (SVG, PNG, JPEG, WebP, GIF)
         let img_srcs = self.active().page.image_srcs();
-        for src in img_srcs.into_iter().take(24) {
-            if src.ends_with(".svg") || src.contains(".svg?") {
-                continue;
-            }
+        for src in img_srcs.into_iter().take(32) {
             let resolved = resolve_url(base_url, &src);
             let req = HttpRequest {
                 method: "GET".into(),
@@ -188,6 +188,26 @@ impl Browser {
                 }
             }
         }
+
+        // 3. Fetch and execute external <script src="..."> in document order
+        let script_srcs = self.active().page.script_srcs();
+        for src in script_srcs.into_iter().take(16) {
+            let resolved = resolve_url(base_url, &src);
+            let req = HttpRequest {
+                method: "GET".into(),
+                url: resolved.clone(),
+                headers: Vec::new(),
+                body: Vec::new(),
+                initiator_origin: Some(origin.clone()),
+            };
+            if let Ok(resp) = self.transport.fetch(&req) {
+                if resp.status < 400 {
+                    let body = resp.body_text();
+                    let _ = self.active_mut().page.exec_external_script(&body, &resolved);
+                }
+            }
+        }
+
         self.active_mut().page.ensure_layout();
     }
 

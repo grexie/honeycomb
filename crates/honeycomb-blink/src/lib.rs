@@ -6,6 +6,7 @@ pub mod dom;
 pub mod html;
 pub mod layout;
 pub mod paint;
+pub mod webgl_bindings;
 
 use bindings::{dispatch_dom_event, install_dom_bindings, EventRegistry};
 use css::{compute_styles, ComputedStyle};
@@ -13,16 +14,18 @@ use dom::{Document, NodeId};
 use html::parse_html;
 use layout::{build_layout, LayoutBox};
 use paint::paint_layout;
+use webgl_bindings::CanvasRegistry;
 use honeycomb_skia::{SkColor, SkImage, SkSurface};
 use solid_v8::{Isolate, IsolateConfig, V8Error};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-/// Complete Blink Web Page engine combining HTML5, CSS3, DOM, `solid-v8`, LayoutNG, and Skia Paint.
+/// Complete Blink Web Page engine combining HTML5, CSS3, DOM, `solid-v8`, WebGL/2D Canvas, LayoutNG, and Skia Paint.
 pub struct BlinkPage {
     pub doc: Rc<RefCell<Document>>,
     pub events: Rc<RefCell<EventRegistry>>,
+    pub canvases: Rc<RefCell<CanvasRegistry>>,
     pub isolate: Isolate,
     pub external_stylesheets: Vec<String>,
     pub images: HashMap<String, SkImage>,
@@ -37,11 +40,19 @@ impl BlinkPage {
     pub fn new(width: u32, height: u32) -> Result<Self, V8Error> {
         let doc = Rc::new(RefCell::new(Document::new()));
         let events = Rc::new(RefCell::new(EventRegistry::default()));
+        let canvases = Rc::new(RefCell::new(CanvasRegistry::default()));
         let mut isolate = Isolate::new(IsolateConfig::default())?;
-        install_dom_bindings(&mut isolate, doc.clone(), events.clone(), (width, height))?;
+        install_dom_bindings(
+            &mut isolate,
+            doc.clone(),
+            events.clone(),
+            canvases.clone(),
+            (width, height),
+        )?;
         Ok(Self {
             doc,
             events,
+            canvases,
             isolate,
             external_stylesheets: Vec::new(),
             images: HashMap::new(),
@@ -79,13 +90,45 @@ impl BlinkPage {
     }
 
     pub fn image_srcs(&self) -> Vec<String> {
-        self.doc
+        let mut urls: Vec<String> = self
+            .doc
             .borrow()
             .nodes
             .iter()
             .filter(|n| n.tag() == Some("img"))
             .filter_map(|n| n.attr("src").map(|s| s.to_string()))
+            .collect();
+        for st in &self.styles {
+            if let Some(ref u) = st.mask_image {
+                if !urls.contains(u) {
+                    urls.push(u.clone());
+                }
+            }
+        }
+        urls
+    }
+
+    pub fn script_srcs(&self) -> Vec<String> {
+        self.doc
+            .borrow()
+            .nodes
+            .iter()
+            .filter(|n| {
+                n.tag() == Some("script")
+                    && !matches!(
+                        n.attr("type").map(|t| t.to_ascii_lowercase()).as_deref(),
+                        Some("application/ld+json" | "application/json" | "importmap")
+                    )
+            })
+            .filter_map(|n| n.attr("src").map(|s| s.to_string()))
             .collect()
+    }
+
+    pub fn exec_external_script(&mut self, code: &str, name: &str) -> Result<(), V8Error> {
+        let res = self.isolate.eval(code, name);
+        let _ = self.isolate.run_pending_timers();
+        self.doc.borrow_mut().dirty = true;
+        res.map(|_| ())
     }
 
     pub fn scroll_to_anchor(&mut self, fragment: &str) {
@@ -114,7 +157,14 @@ impl BlinkPage {
         let scripts: Vec<String> = parsed
             .nodes
             .iter()
-            .filter(|n| n.tag() == Some("script") && n.attr("src").is_none())
+            .filter(|n| {
+                n.tag() == Some("script")
+                    && n.attr("src").is_none()
+                    && !matches!(
+                        n.attr("type").map(|t| t.to_ascii_lowercase()).as_deref(),
+                        Some("application/ld+json" | "application/json" | "importmap")
+                    )
+            })
             .map(|n| parsed.text_content(n.id))
             .filter(|s| !s.trim().is_empty())
             .collect();
@@ -125,11 +175,13 @@ impl BlinkPage {
             local_storage: prev_storage,
             ..Default::default()
         }));
+        self.canvases = Rc::new(RefCell::new(CanvasRegistry::default()));
         self.isolate = Isolate::new(IsolateConfig::default())?;
         install_dom_bindings(
             &mut self.isolate,
             self.doc.clone(),
             self.events.clone(),
+            self.canvases.clone(),
             (self.viewport_w, self.viewport_h),
         )?;
         self.external_stylesheets.clear();
@@ -173,7 +225,15 @@ impl BlinkPage {
             .map(|s| s.background_color)
             .filter(|c| c.a > 0)
             .unwrap_or(SkColor::WHITE);
-        let pic = paint_layout(&doc_ref, &self.styles, &self.images, tree, self.scroll_y);
+        let canvas_imgs = self.canvases.borrow_mut().snapshot_images();
+        let pic = paint_layout(
+            &doc_ref,
+            &self.styles,
+            &self.images,
+            &canvas_imgs,
+            tree,
+            self.scroll_y,
+        );
         let mut canvas = surface.canvas();
         canvas.save();
         if scale_factor != 1.0 {
@@ -246,7 +306,14 @@ impl BlinkPage {
                 break;
             }
         }
-        let _ = dispatch_dom_event(&mut self.isolate, &self.doc, &self.events, nid, "click");
+        let _ = dispatch_dom_event(
+            &mut self.isolate,
+            &self.doc,
+            &self.events,
+            &self.canvases,
+            nid,
+            "click",
+        );
         self.ensure_layout();
         if let Some(nav) = self.events.borrow_mut().pending_nav.take() {
             return Some(nav);
@@ -261,7 +328,14 @@ impl BlinkPage {
         let mut cur = self.doc.borrow().input_value(nid);
         cur.push_str(text);
         self.doc.borrow_mut().set_input_value(nid, cur);
-        let _ = dispatch_dom_event(&mut self.isolate, &self.doc, &self.events, nid, "input");
+        let _ = dispatch_dom_event(
+            &mut self.isolate,
+            &self.doc,
+            &self.events,
+            &self.canvases,
+            nid,
+            "input",
+        );
         self.ensure_layout();
         true
     }
@@ -348,5 +422,41 @@ mod tests {
         assert_eq!(surface.pixel(2, 2), SkColor::rgb(17, 24, 39));
         let png = surface.encode_png().unwrap();
         assert_eq!(&png[0..8], b"\x89PNG\r\n\x1a\n");
+    }
+
+    #[test]
+    fn renders_live_webgl_canvas_from_javascript() {
+        let mut page = BlinkPage::new(128, 128).unwrap();
+        let html = r#"<html><body style="margin:0;background:#000">
+            <canvas id="gl" width="128" height="128"></canvas>
+            <script>
+                var c = document.getElementById('gl');
+                var gl = c.getContext('webgl2');
+                gl.clearColor(0.0, 0.0, 0.0, 1.0);
+                gl.clear(gl.COLOR_BUFFER_BIT);
+                var vs = gl.createShader(gl.VERTEX_SHADER);
+                gl.shaderSource(vs, 'attribute vec2 p; void main(){ gl_Position = vec4(p, 0.0, 1.0); }');
+                gl.compileShader(vs);
+                var fs = gl.createShader(gl.FRAGMENT_SHADER);
+                gl.shaderSource(fs, 'precision mediump float; void main(){ gl_FragColor = vec4(0.2, 0.9, 0.4, 1.0); }');
+                gl.compileShader(fs);
+                var prog = gl.createProgram();
+                gl.attachShader(prog, vs);
+                gl.attachShader(prog, fs);
+                gl.linkProgram(prog);
+                gl.useProgram(prog);
+                var buf = gl.createBuffer();
+                gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+                gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, 0, 1]), gl.STATIC_DRAW);
+                var loc = gl.getAttribLocation(prog, 'p');
+                gl.enableVertexAttribArray(loc);
+                gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+                gl.drawArrays(gl.TRIANGLES, 0, 3);
+            </script>
+        </body></html>"#;
+        page.load_html(html, "https://example.com").unwrap();
+        let surf = page.render_surface();
+        let mid = surf.pixel(64, 64);
+        assert!(mid.g > 200 && mid.r < 80, "expected green WebGL triangle at center, got {:?}", mid);
     }
 }

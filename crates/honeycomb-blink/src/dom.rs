@@ -168,6 +168,37 @@ impl Document {
         self.dirty = true;
     }
 
+    pub fn replace_child(&mut self, parent: NodeId, new_child: NodeId, old_child: NodeId) {
+        if parent >= self.nodes.len() || new_child >= self.nodes.len() || old_child >= self.nodes.len() {
+            return;
+        }
+        if let Some(old_p) = self.nodes[new_child].parent {
+            self.nodes[old_p].children.retain(|&c| c != new_child);
+        }
+        if let Some(pos) = self.nodes[parent].children.iter().position(|&c| c == old_child) {
+            self.nodes[parent].children[pos] = new_child;
+            self.nodes[new_child].parent = Some(parent);
+            self.nodes[old_child].parent = None;
+            self.dirty = true;
+        }
+    }
+
+    pub fn query_selector_all_in(&self, root: NodeId, selector: &str) -> Vec<NodeId> {
+        let mut out = Vec::new();
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            if id != root && self.matches_selector_list(id, selector) {
+                out.push(id);
+            }
+            if let Some(n) = self.nodes.get(id) {
+                for &c in n.children.iter().rev() {
+                    stack.push(c);
+                }
+            }
+        }
+        out
+    }
+
     pub fn clear_children(&mut self, parent: NodeId) {
         if parent >= self.nodes.len() {
             return;

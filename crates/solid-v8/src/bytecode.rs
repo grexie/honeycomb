@@ -392,8 +392,29 @@ impl Compiler {
         }
     }
 
+    fn define_var_local(&mut self, name: &str) -> u16 {
+        if let Some(&r) = self.scopes[0].locals.get(name) {
+            return r;
+        }
+        let r = self.alloc_reg();
+        self.scopes[0].locals.insert(name.to_string(), r);
+        r
+    }
+
     fn emit_bind_var(&mut self, name: &str) {
-        if self.is_script && self.scopes.len() == 1 {
+        self.emit_bind_var_kind(name, false);
+    }
+
+    fn emit_bind_var_kind(&mut self, name: &str, is_var: bool) {
+        if is_var {
+            if self.is_script {
+                let c = self.add_str_const(name);
+                self.emit(Op::DefGlobal(c));
+            } else {
+                let r = self.define_var_local(name);
+                self.emit(Op::Star(r));
+            }
+        } else if self.is_script && self.scopes.len() == 1 {
             let c = self.add_str_const(name);
             self.emit(Op::DefGlobal(c));
         } else {
@@ -423,6 +444,9 @@ impl Compiler {
                 child.patch_jump(j, end);
             }
         }
+        // Pre-allocate local slots for all hoisted `function` & `var` declarations so nested
+        // closures capture sibling functions and `var` bindings regardless of declaration order.
+        child.predeclare_hoisted_vars(body);
         // Hoist nested function declarations
         for s in body {
             if let Stmt::FunctionDecl { name, params, body } = s {
@@ -437,6 +461,73 @@ impl Compiler {
         child.emit(Op::LdaUndefined);
         child.emit(Op::Return);
         Ok(Rc::new(child.finish()))
+    }
+
+    fn predeclare_hoisted_vars(&mut self, stmts: &[Stmt]) {
+        for s in stmts {
+            match s {
+                Stmt::FunctionDecl { name, .. } => {
+                    self.define_var_local(name);
+                }
+                Stmt::VarDecl {
+                    kind: VarKind::Var,
+                    decls,
+                } => {
+                    for (pat, _) in decls {
+                        match pat {
+                            Pattern::Ident(n) => {
+                                self.define_var_local(n);
+                            }
+                            Pattern::Array(items) => {
+                                for n in items.iter().flatten() {
+                                    self.define_var_local(n);
+                                }
+                            }
+                            Pattern::Object(pairs) => {
+                                for (_, n) in pairs {
+                                    self.define_var_local(n);
+                                }
+                            }
+                        }
+                    }
+                }
+                Stmt::Block(inner) => self.predeclare_hoisted_vars(inner),
+                Stmt::If {
+                    then_branch,
+                    else_branch,
+                    ..
+                } => {
+                    self.predeclare_hoisted_vars(std::slice::from_ref(then_branch.as_ref()));
+                    if let Some(eb) = else_branch {
+                        self.predeclare_hoisted_vars(std::slice::from_ref(eb.as_ref()));
+                    }
+                }
+                Stmt::While { body, .. } | Stmt::DoWhile { body, .. } => {
+                    self.predeclare_hoisted_vars(std::slice::from_ref(body.as_ref()));
+                }
+                Stmt::For { init, body, .. } => {
+                    if let Some(i) = init {
+                        self.predeclare_hoisted_vars(std::slice::from_ref(i.as_ref()));
+                    }
+                    self.predeclare_hoisted_vars(std::slice::from_ref(body.as_ref()));
+                }
+                Stmt::Try {
+                    body,
+                    catch_body,
+                    finally_body,
+                    ..
+                } => {
+                    self.predeclare_hoisted_vars(body);
+                    if let Some(cb) = catch_body {
+                        self.predeclare_hoisted_vars(cb);
+                    }
+                    if let Some(fb) = finally_body {
+                        self.predeclare_hoisted_vars(fb);
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     fn compile_func_decl(
@@ -463,7 +554,8 @@ impl Compiler {
                 self.pop_scope();
                 Ok(())
             }
-            Stmt::VarDecl { decls, .. } => {
+            Stmt::VarDecl { kind, decls } => {
+                let is_var = matches!(kind, VarKind::Var);
                 for (pat, init) in decls {
                     if let Some(e) = init {
                         self.compile_expr(e)?;
@@ -471,7 +563,7 @@ impl Compiler {
                         self.emit(Op::LdaUndefined);
                     }
                     match pat {
-                        Pattern::Ident(name) => self.emit_bind_var(name),
+                        Pattern::Ident(name) => self.emit_bind_var_kind(name, is_var),
                         Pattern::Array(names) => {
                             let arr_reg = self.alloc_reg();
                             self.emit(Op::Star(arr_reg));
@@ -484,7 +576,7 @@ impl Compiler {
                                         obj: arr_reg,
                                         key: idx_reg,
                                     });
-                                    self.emit_bind_var(n);
+                                    self.emit_bind_var_kind(n, is_var);
                                 }
                             }
                         }
@@ -499,7 +591,7 @@ impl Compiler {
                                     name: name_c,
                                     ic_slot: ic,
                                 });
-                                self.emit_bind_var(local);
+                                self.emit_bind_var_kind(local, is_var);
                             }
                         }
                     }

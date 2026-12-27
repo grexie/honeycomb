@@ -1,10 +1,11 @@
 //! Blink Paint Layer -> Skia `SkPicture` Display List Generation.
 
 use crate::css::{ComputedStyle, ObjectFit};
-use crate::dom::{Document, NodeKind};
+use crate::dom::{Document, NodeId, NodeKind};
 use crate::layout::LayoutBox;
 use honeycomb_skia::{
-    DrawCmd, SkColor, SkFont, SkImage, SkPaint, SkPicture, SkPoint, SkRRect, SkRect, SkShader,
+    rasterize_svg, tint_mask_image, DrawCmd, SkColor, SkFont, SkImage, SkPaint, SkPicture, SkPoint,
+    SkRRect, SkRect, SkShader,
 };
 use std::collections::HashMap;
 
@@ -12,6 +13,7 @@ pub fn paint_layout(
     doc: &Document,
     styles: &[ComputedStyle],
     images: &HashMap<String, SkImage>,
+    canvases: &HashMap<NodeId, SkImage>,
     root: &LayoutBox,
     scroll_y: f32,
 ) -> SkPicture {
@@ -20,7 +22,7 @@ pub fn paint_layout(
     if scroll_y != 0.0 {
         pic.push(DrawCmd::Translate(0.0, -scroll_y));
     }
-    paint_box(doc, styles, images, root, &mut pic);
+    paint_box(doc, styles, images, canvases, root, 1.0, &mut pic);
     pic.push(DrawCmd::Restore);
     pic
 }
@@ -29,11 +31,14 @@ fn paint_box(
     doc: &Document,
     styles: &[ComputedStyle],
     images: &HashMap<String, SkImage>,
+    canvases: &HashMap<NodeId, SkImage>,
     lb: &LayoutBox,
+    parent_opacity: f32,
     pic: &mut SkPicture,
 ) {
     let st = &styles[lb.node_id];
-    if st.visibility_hidden || st.opacity <= 0.005 {
+    let eff_opacity = parent_opacity * st.opacity;
+    if st.visibility_hidden || st.clip_hidden || st.translate_y_offscreen || eff_opacity <= 0.005 {
         return;
     }
     let r = lb.rect;
@@ -46,32 +51,55 @@ fn paint_box(
             dx: sh.dx,
             dy: sh.dy,
             blur: sh.blur,
-            color: sh.color.mul_alpha(st.opacity),
+            color: sh.color.mul_alpha(eff_opacity),
         });
     }
 
-    // 2. Background (gradient or solid color)
-    if let Some(ref grad) = st.background_gradient {
+    // 2. Background (CSS mask, gradient, or solid color)
+    if let Some(ref mask_url) = st.mask_image {
+        if let Some(mask_img) = images.get(mask_url) {
+            let tint_col = if st.background_color.a > 0 {
+                st.background_color.mul_alpha(eff_opacity)
+            } else {
+                st.color.mul_alpha(eff_opacity)
+            };
+            let tinted = tint_mask_image(mask_img, tint_col);
+            let dest = compute_image_dest(r, tinted.width as f32, tinted.height as f32, ObjectFit::Contain);
+            pic.push(DrawCmd::Image {
+                image: tinted,
+                dest,
+                radius: st.border_radius,
+            });
+        }
+    } else if let Some(ref grad) = st.background_gradient {
         let rad = (grad.angle_deg - 90.0).to_radians();
         let cx = r.x + r.width * 0.5;
         let cy = r.y + r.height * 0.5;
         let dx = rad.cos() * r.width * 0.5;
         let dy = rad.sin() * r.height * 0.5;
+        let stops = grad
+            .stops
+            .iter()
+            .map(|s| honeycomb_skia::GradientStop {
+                offset: s.offset,
+                color: s.color.mul_alpha(eff_opacity),
+            })
+            .collect();
         let shader = SkShader::LinearGradient {
             start: SkPoint::new(cx - dx, cy - dy),
             end: SkPoint::new(cx + dx, cy + dy),
-            stops: grad.stops.clone(),
+            stops,
         };
         let paint = SkPaint::fill(SkColor::WHITE).with_shader(shader);
         pic.push(DrawCmd::RRect(rr, paint));
     } else if st.background_color.a > 0 {
-        let paint = SkPaint::fill(st.background_color.mul_alpha(st.opacity));
+        let paint = SkPaint::fill(st.background_color.mul_alpha(eff_opacity));
         pic.push(DrawCmd::RRect(rr, paint));
     }
 
     // 3. Per-side borders (or uniform rounded border)
     let [bt, br, bb, bl] = st.border_width;
-    let bcol = st.border_color.mul_alpha(st.opacity);
+    let bcol = st.border_color.mul_alpha(eff_opacity);
     if bt > 0.0 && bt == br && br == bb && bb == bl {
         pic.push(DrawCmd::RRect(rr, SkPaint::stroke(bcol, bt)));
     } else {
@@ -89,7 +117,7 @@ fn paint_box(
         }
     }
 
-    // 4. <img> element rasterization
+    // 4. <img>, inline <svg>, and <canvas> (WebGL / 2D) rasterization
     if let NodeKind::Element { tag, .. } = &doc.nodes[lb.node_id].kind {
         if tag == "img" {
             if let Some(src) = doc.nodes[lb.node_id].attr("src") {
@@ -101,6 +129,25 @@ fn paint_box(
                         radius: st.border_radius,
                     });
                 }
+            }
+        } else if tag == "svg" {
+            let xml = doc.outer_html(lb.node_id);
+            let rw = (lb.content_rect.width * 2.0).round().clamp(16.0, 512.0) as u32;
+            let rh = (lb.content_rect.height * 2.0).round().clamp(16.0, 512.0) as u32;
+            if let Ok(img) = rasterize_svg(&xml, rw, rh, st.color.mul_alpha(eff_opacity), st.rotate_deg) {
+                pic.push(DrawCmd::Image {
+                    image: img,
+                    dest: lb.content_rect,
+                    radius: st.border_radius,
+                });
+            }
+        } else if tag == "canvas" {
+            if let Some(img) = canvases.get(&lb.node_id) {
+                pic.push(DrawCmd::Image {
+                    image: img.clone(),
+                    dest: lb.content_rect,
+                    radius: st.border_radius,
+                });
             }
         }
     }
@@ -124,7 +171,7 @@ fn paint_box(
         let color = if is_placeholder {
             SkColor::rgb(142, 142, 147)
         } else {
-            st.color.mul_alpha(st.opacity)
+            st.color.mul_alpha(eff_opacity)
         };
         for line in &lb.text_lines {
             pic.push(DrawCmd::Text {
@@ -146,15 +193,18 @@ fn paint_box(
     }
 
     // 7. Children (clipped when overflow: hidden)
-    if st.overflow_hidden {
-        pic.push(DrawCmd::Save);
-        pic.push(DrawCmd::ClipRect(lb.content_rect));
-    }
-    for child in &lb.children {
-        paint_box(doc, styles, images, child, pic);
-    }
-    if st.overflow_hidden {
-        pic.push(DrawCmd::Restore);
+    let is_svg = matches!(&doc.nodes[lb.node_id].kind, NodeKind::Element { tag, .. } if tag == "svg");
+    if !is_svg {
+        if st.overflow_hidden {
+            pic.push(DrawCmd::Save);
+            pic.push(DrawCmd::ClipRect(lb.content_rect));
+        }
+        for child in &lb.children {
+            paint_box(doc, styles, images, canvases, child, eff_opacity, pic);
+        }
+        if st.overflow_hidden {
+            pic.push(DrawCmd::Restore);
+        }
     }
 }
 

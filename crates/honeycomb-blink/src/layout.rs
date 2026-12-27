@@ -143,9 +143,16 @@ fn layout_node(
         } else {
             cb
         };
-        if let Some(l) = st.left.resolve(base_cb.width) {
+        let resolved_l = st.left.resolve(base_cb.width);
+        let resolved_r = st.right.resolve(base_cb.width);
+        if let (Some(l), Some(r)) = (resolved_l, resolved_r) {
             box_x = base_cb.x + l;
-        } else if let Some(r) = st.right.resolve(base_cb.width) {
+            if st.width == Length::Auto {
+                box_w = (base_cb.width - l - r).max(0.0);
+            }
+        } else if let Some(l) = resolved_l {
+            box_x = base_cb.x + l;
+        } else if let Some(r) = resolved_r {
             box_x = base_cb.right() - r - box_w;
         } else {
             box_x = base_cb.x;
@@ -229,6 +236,20 @@ fn layout_node(
                     box_w = target_w + horiz_extra;
                     content_h = target_h;
                 }
+            } else if tag == "svg" {
+                let attr_w = doc.nodes[node_id].attr("width").and_then(|s| s.trim_end_matches("px").parse::<f32>().ok());
+                let attr_h = doc.nodes[node_id].attr("height").and_then(|s| s.trim_end_matches("px").parse::<f32>().ok());
+                let target_w = st.width.resolve(ref_w).or(attr_w).unwrap_or(24.0);
+                let target_h = st.height.resolve(ref_h).or(attr_h).unwrap_or(target_w);
+                box_w = target_w + horiz_extra;
+                content_h = target_h;
+            } else if tag == "canvas" {
+                let attr_w = doc.nodes[node_id].attr("width").and_then(|s| s.parse::<f32>().ok());
+                let attr_h = doc.nodes[node_id].attr("height").and_then(|s| s.parse::<f32>().ok());
+                let target_w = st.width.resolve(ref_w).or(attr_w).unwrap_or(300.0);
+                let target_h = st.height.resolve(ref_h).or(attr_h).unwrap_or(150.0);
+                box_w = target_w + horiz_extra;
+                content_h = target_h;
             } else if tag == "input" {
                 let val = doc.input_value(node_id);
                 let display_text = if val.is_empty() {
@@ -263,7 +284,7 @@ fn layout_node(
                     Display::Flex => {
                         content_h = layout_flex(
                             doc, styles, images, &visible_children, st,
-                            content_x, content_y, content_w, explicit_h.unwrap_or(avail_h), child_cb, vw, vh, &mut children,
+                            content_x, content_y, content_w, explicit_h.unwrap_or(avail_h), explicit_h.map(|h| (h - vert_extra).max(0.0)), child_cb, vw, vh, &mut children,
                         );
                     }
                     Display::Grid if !st.grid_cols.is_empty() => {
@@ -367,7 +388,27 @@ fn layout_flow(
                 row_start_idx = out.len();
                 lb = layout_node(doc, styles, images, cid, inline_x, cur_y, cw, ah, cb, vw, vh);
             }
-            inline_x += lb.rect.width + cst.margin[3] + cst.margin[1] + 4.0;
+            let trailing_space = match &doc.nodes[cid].kind {
+                NodeKind::Text(t) if t.chars().last().map(|c| c.is_whitespace()).unwrap_or(false) => {
+                    SkFont::new(cst.font_size).char_advance(' ')
+                }
+                _ => 0.0,
+            };
+            let leading_space = if inline_x > cx {
+                match &doc.nodes[cid].kind {
+                    NodeKind::Text(t) if t.chars().next().map(|c| c.is_whitespace()).unwrap_or(false) => {
+                        SkFont::new(cst.font_size).char_advance(' ')
+                    }
+                    _ => 0.0,
+                }
+            } else {
+                0.0
+            };
+            if leading_space > 0.0 {
+                offset_layout_box(&mut lb, leading_space, 0.0);
+                inline_x += leading_space;
+            }
+            inline_x += lb.rect.width + cst.margin[3] + cst.margin[1] + trailing_space;
             row_h = row_h.max(lb.rect.height + cst.margin[0] + cst.margin[2]);
             out.push(lb);
         } else {
@@ -425,6 +466,7 @@ fn layout_flex(
     cy: f32,
     cw: f32,
     ah: f32,
+    definite_h: Option<f32>,
     cb: SkRect,
     vw: f32,
     vh: f32,
@@ -445,9 +487,23 @@ fn layout_flex(
         FlexDirection::Column => {
             let gap = st.row_gap.max(st.gap);
             let mut cur_y = cy;
+            let mut col_boxes = Vec::with_capacity(elem_kids.len());
             for (i, &cid) in elem_kids.iter().enumerate() {
-                let mut lb = layout_node(doc, styles, images, cid, cx, cur_y, cw, ah, cb, vw, vh);
-                if !matches!(styles[cid].position, Position::Absolute | Position::Fixed) {
+                let cst = &styles[cid];
+                let item_avail_w = if cst.width == Length::Auto
+                    && matches!(st.align_items, AlignItems::Center | AlignItems::FlexEnd)
+                {
+                    let iw = estimate_intrinsic_width(doc, styles, images, cid, cw)
+                        + cst.padding[1]
+                        + cst.padding[3]
+                        + cst.border_width[1]
+                        + cst.border_width[3];
+                    if iw > 1.0 && iw < cw { iw } else { cw }
+                } else {
+                    cw
+                };
+                let mut lb = layout_node(doc, styles, images, cid, cx, cur_y, item_avail_w, ah, cb, vw, vh);
+                if !matches!(cst.position, Position::Absolute | Position::Fixed) {
                     if lb.rect.width < cw {
                         let dx = match st.align_items {
                             AlignItems::Center => (cx + (cw - lb.rect.width) * 0.5) - lb.rect.x,
@@ -458,14 +514,38 @@ fn layout_flex(
                             offset_layout_box(&mut lb, dx, 0.0);
                         }
                     }
-                    cur_y += lb.rect.height + styles[cid].margin[0] + styles[cid].margin[2];
+                    cur_y += lb.rect.height + cst.margin[0] + cst.margin[2];
                     if i + 1 < elem_kids.len() {
                         cur_y += gap;
                     }
                 }
-                out.push(lb);
+                col_boxes.push(lb);
             }
-            (cur_y - cy).max(0.0)
+            // Distribute remaining vertical space to `flex-grow` children ONLY when container height is definite
+            let used_h = (cur_y - cy).max(0.0);
+            let total_grow: f32 = elem_kids.iter().map(|&cid| styles[cid].flex_grow).sum();
+            if let Some(target_h) = definite_h {
+                if total_grow > 0.0 && target_h > used_h + 1.0 {
+                    let extra = target_h - used_h;
+                    let mut dy_acc = 0.0f32;
+                    for (i, lb) in col_boxes.iter_mut().enumerate() {
+                        if dy_acc > 0.5 {
+                            offset_layout_box(lb, 0.0, dy_acc);
+                        }
+                        let g = styles[elem_kids[i]].flex_grow;
+                        if g > 0.0 {
+                            let add = extra * (g / total_grow);
+                            lb.rect.height += add;
+                            lb.content_rect.height += add;
+                            dy_acc += add;
+                        }
+                    }
+                    out.extend(col_boxes);
+                    return target_h;
+                }
+            }
+            out.extend(col_boxes);
+            used_h
         }
         FlexDirection::Row => {
             let gap = st.col_gap.max(st.gap);
@@ -522,10 +602,16 @@ fn layout_flex(
                 _ => (cx, 0.0),
             };
 
+            let row_cross_h = max_h.max(
+                st.min_height
+                    .resolve(ah)
+                    .map(|mh| (mh - st.padding[0] - st.padding[2] - st.border_width[0] - st.border_width[2]).max(0.0))
+                    .unwrap_or(0.0),
+            );
             for mut lb in items {
                 let dy = match st.align_items {
-                    AlignItems::Center => (max_h - lb.rect.height) * 0.5,
-                    AlignItems::FlexEnd => max_h - lb.rect.height,
+                    AlignItems::Center => (row_cross_h - lb.rect.height) * 0.5,
+                    AlignItems::FlexEnd => row_cross_h - lb.rect.height,
                     _ => 0.0,
                 };
                 let dx = x - lb.rect.x;
@@ -533,7 +619,7 @@ fn layout_flex(
                 x += lb.rect.width + gap + extra_gap;
                 out.push(lb);
             }
-            max_h
+            row_cross_h
         }
     }
 }
@@ -598,12 +684,45 @@ fn layout_grid(
     let mut cur_y = cy;
     for row in elem_kids.chunks(cols) {
         let mut x = cx;
+        let mut row_boxes = Vec::with_capacity(row.len());
         let mut row_h = 0.0f32;
         for (c_idx, &cid) in row.iter().enumerate() {
             let col_w = col_widths.get(c_idx).copied().unwrap_or(cw / cols as f32);
             let lb = layout_node(doc, styles, images, cid, x, cur_y, col_w, ah, cb, vw, vh);
             row_h = row_h.max(lb.rect.height);
             x += col_w + cgap;
+            row_boxes.push((c_idx, cid, lb));
+        }
+        // Stretch shorter flex-column grid cells to match the row height so footers align horizontally
+        for (_c_idx, cid, mut lb) in row_boxes {
+            let extra = row_h - lb.rect.height;
+            if extra > 1.0
+                && styles[cid].display == Display::Flex
+                && styles[cid].flex_direction == FlexDirection::Column
+            {
+                let total_grow: f32 = lb
+                    .children
+                    .iter()
+                    .map(|c| styles[c.node_id].flex_grow)
+                    .sum();
+                if total_grow > 0.0 {
+                    let mut dy_acc = 0.0f32;
+                    for child in &mut lb.children {
+                        if dy_acc > 0.5 {
+                            offset_layout_box(child, 0.0, dy_acc);
+                        }
+                        let g = styles[child.node_id].flex_grow;
+                        if g > 0.0 {
+                            let add = extra * (g / total_grow);
+                            child.rect.height += add;
+                            child.content_rect.height += add;
+                            dy_acc += add;
+                        }
+                    }
+                }
+                lb.rect.height = row_h;
+                lb.content_rect.height += extra;
+            }
             out.push(lb);
         }
         cur_y += row_h + rgap;
@@ -625,6 +744,21 @@ fn offset_layout_box(lb: &mut LayoutBox, dx: f32, dy: f32) {
     }
 }
 
+fn visible_text_content(doc: &Document, styles: &[ComputedStyle], node_id: NodeId, out: &mut String) {
+    if styles[node_id].display == Display::None || styles[node_id].clip_hidden {
+        return;
+    }
+    match &doc.nodes[node_id].kind {
+        NodeKind::Text(t) => out.push_str(t),
+        NodeKind::Element { .. } | NodeKind::Document => {
+            for &c in &doc.nodes[node_id].children {
+                visible_text_content(doc, styles, c, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn estimate_intrinsic_width(
     doc: &Document,
     styles: &[ComputedStyle],
@@ -633,17 +767,37 @@ fn estimate_intrinsic_width(
     max_w: f32,
 ) -> f32 {
     let st = &styles[node_id];
+    if st.display == Display::None || st.clip_hidden {
+        return 0.0;
+    }
     let font = SkFont::new(st.font_size)
         .with_bold(st.font_bold)
         .with_monospace(st.font_monospace);
+    let measure = |raw: &str| -> f32 {
+        let mut s = collapse_ws(raw);
+        match st.text_transform {
+            TextTransform::Uppercase => s = s.to_uppercase(),
+            TextTransform::Lowercase => s = s.to_lowercase(),
+            TextTransform::None => {}
+        }
+        if s.is_empty() { 0.0 } else { (font.measure_text(&s).ceil() + 3.0).min(max_w) }
+    };
     match &doc.nodes[node_id].kind {
-        NodeKind::Text(t) => font.measure_text(&collapse_ws(t)).min(max_w),
+        NodeKind::Text(t) => measure(t),
         NodeKind::Element { tag, .. } if tag == "input" => 200.0,
+        NodeKind::Element { tag, .. } if tag == "svg" => {
+            let attr_w = doc.nodes[node_id].attr("width").and_then(|s| s.trim_end_matches("px").parse::<f32>().ok());
+            st.width.resolve(max_w).or(attr_w).unwrap_or(24.0).min(max_w)
+        }
+        NodeKind::Element { tag, .. } if tag == "canvas" => {
+            let attr_w = doc.nodes[node_id].attr("width").and_then(|s| s.parse::<f32>().ok());
+            st.width.resolve(max_w).or(attr_w).unwrap_or(300.0).min(max_w)
+        }
         NodeKind::Element { tag, .. } if tag == "img" => {
             let attr_w = doc.nodes[node_id].attr("width").and_then(|s| s.parse::<f32>().ok());
             let src = doc.nodes[node_id].attr("src").unwrap_or("");
             let img_w = images.get(src).map(|img| img.width as f32);
-            attr_w.or(img_w).unwrap_or(0.0).min(max_w)
+            st.width.resolve(max_w).or(attr_w).or(img_w).unwrap_or(0.0).min(max_w)
         }
         NodeKind::Element { .. } => {
             if st.display == Display::Flex && st.flex_direction == FlexDirection::Row {
@@ -653,6 +807,7 @@ fn estimate_intrinsic_width(
                     .copied()
                     .filter(|&c| {
                         styles[c].display != Display::None
+                            && !styles[c].clip_hidden
                             && !matches!(&doc.nodes[c].kind, NodeKind::Text(t) if t.trim().is_empty())
                             && !matches!(doc.nodes[c].kind, NodeKind::Comment(_))
                     })
@@ -675,8 +830,9 @@ fn estimate_intrinsic_width(
                 }
                 sum.min(max_w)
             } else {
-                let text = collapse_ws(&doc.text_content(node_id));
-                font.measure_text(&text).min(max_w)
+                let mut text = String::new();
+                visible_text_content(doc, styles, node_id, &mut text);
+                measure(&text)
             }
         }
         _ => 0.0,

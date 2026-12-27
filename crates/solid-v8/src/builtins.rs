@@ -132,6 +132,53 @@ pub fn register_builtins(iso: &mut Isolate) -> Result<(), V8Error> {
         Ok(JsValue::Str(String::from_utf8_lossy(&out).into_owned()))
     })?;
 
+    iso.define_native_method(global, "escape", |iso, _this, args| {
+        let s = args.first().map(|v| iso.to_string(v)).unwrap_or_default();
+        let mut out = String::with_capacity(s.len());
+        for ch in s.chars() {
+            let code = ch as u32;
+            if ch.is_ascii_alphanumeric() || matches!(ch, '@' | '*' | '_' | '+' | '-' | '.' | '/') {
+                out.push(ch);
+            } else if code < 256 {
+                out.push_str(&format!("%{:02X}", code));
+            } else {
+                out.push_str(&format!("%u{:04X}", code));
+            }
+        }
+        Ok(JsValue::Str(out))
+    })?;
+
+    iso.define_native_method(global, "unescape", |iso, _this, args| {
+        let s = args.first().map(|v| iso.to_string(v)).unwrap_or_default();
+        let bytes = s.as_bytes();
+        let mut out = String::with_capacity(s.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' && i + 2 < bytes.len() {
+                if bytes[i + 1] == b'u' && i + 5 < bytes.len() {
+                    if let Ok(hex) = std::str::from_utf8(&bytes[i + 2..i + 6]) {
+                        if let Ok(v) = u32::from_str_radix(hex, 16) {
+                            if let Some(c) = char::from_u32(v) {
+                                out.push(c);
+                                i += 6;
+                                continue;
+                            }
+                        }
+                    }
+                } else if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                    if let Ok(v) = u8::from_str_radix(hex, 16) {
+                        out.push(v as char);
+                        i += 3;
+                        continue;
+                    }
+                }
+            }
+            out.push(bytes[i] as char);
+            i += 1;
+        }
+        Ok(JsValue::Str(out))
+    })?;
+
     iso.define_native_method(global, "setTimeout", |iso, _this, args| {
         let cb = args.first().cloned().unwrap_or(JsValue::Undefined);
         let delay = args.get(1).map(|v| v.to_f64().max(0.0) as u64).unwrap_or(0);
@@ -457,6 +504,60 @@ pub fn register_builtins(iso: &mut Isolate) -> Result<(), V8Error> {
     })?;
     iso.set_global("Date", JsValue::Object(date_obj));
 
+    let perf_obj = iso.alloc_object()?;
+    iso.define_native_method(perf_obj, "now", |_, _, _| {
+        let ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64() * 1000.0)
+            .unwrap_or(0.0);
+        Ok(JsValue::from_f64(ms))
+    })?;
+    iso.set_global("performance", JsValue::Object(perf_obj));
+
+    // TypedArrays & ArrayBuffer (backing WebGL / Canvas2D binary geometry & pixel buffers)
+    for (name, bpe) in [
+        ("Float32Array", 4usize),
+        ("Uint8Array", 1usize),
+        ("Uint8ClampedArray", 1usize),
+        ("Int8Array", 1usize),
+        ("Uint16Array", 2usize),
+        ("Int16Array", 2usize),
+        ("Uint32Array", 4usize),
+        ("Int32Array", 4usize),
+        ("Float64Array", 8usize),
+    ] {
+        let ta_name = name.to_string();
+        let ta_ctor = iso.register_native(name, move |iso, _this, args| {
+            let elems: Vec<JsValue> = match args.first() {
+                Some(JsValue::Object(oid)) => match iso.heap.get(*oid).map(|o| &o.kind).cloned() {
+                    Some(ObjectKind::Array(v)) => v,
+                    _ => Vec::new(),
+                },
+                Some(v) => {
+                    let n = v.to_i32().clamp(0, 1_000_000) as usize;
+                    vec![JsValue::Smi(0); n]
+                }
+                None => Vec::new(),
+            };
+            let byte_len = elems.len() * bpe;
+            let oid = iso.heap.alloc(ObjectKind::Array(elems), None)?;
+            iso.heap.set_property(oid, "__typedArray", JsValue::Str(ta_name.clone()));
+            iso.heap.set_property(oid, "BYTES_PER_ELEMENT", JsValue::Smi(bpe as i32));
+            iso.heap.set_property(oid, "byteLength", JsValue::Smi(byte_len as i32));
+            iso.heap.set_property(oid, "byteOffset", JsValue::Smi(0));
+            Ok(JsValue::Object(oid))
+        })?;
+        iso.heap.set_property(ta_ctor, "BYTES_PER_ELEMENT", JsValue::Smi(bpe as i32));
+        iso.set_global(name, JsValue::Object(ta_ctor));
+    }
+    let ab_ctor = iso.register_native("ArrayBuffer", |iso, _this, args| {
+        let n = args.first().map(|v| v.to_i32().clamp(0, 4_000_000) as usize).unwrap_or(0);
+        let oid = iso.heap.alloc(ObjectKind::Array(vec![JsValue::Smi(0); n]), None)?;
+        iso.heap.set_property(oid, "byteLength", JsValue::Smi(n as i32));
+        Ok(JsValue::Object(oid))
+    })?;
+    iso.set_global("ArrayBuffer", JsValue::Object(ab_ctor));
+
     iso.set_global("NaN", JsValue::Number(f64::NAN));
     iso.set_global("Infinity", JsValue::Number(f64::INFINITY));
     iso.set_global("undefined", JsValue::Undefined);
@@ -526,6 +627,21 @@ pub fn dispatch_builtin_method(
                     None => JsValue::Number(f64::NAN),
                 }
             }
+            "substr" => {
+                let chars: Vec<char> = s.chars().collect();
+                let len = chars.len() as i32;
+                let mut start = args.first().map(|v| v.to_i32()).unwrap_or(0);
+                if start < 0 {
+                    start = (len + start).max(0);
+                }
+                let a = start.min(len) as usize;
+                let count = args
+                    .get(1)
+                    .map(|v| v.to_i32().max(0) as usize)
+                    .unwrap_or(chars.len().saturating_sub(a));
+                let b = (a + count).min(chars.len());
+                JsValue::Str(chars[a..b].iter().collect())
+            }
             "slice" | "substring" => {
                 let chars: Vec<char> = s.chars().collect();
                 let len = chars.len() as i32;
@@ -554,8 +670,20 @@ pub fn dispatch_builtin_method(
                 JsValue::Object(arr)
             }
             "replace" => {
-                let from = args.first().map(|v| iso.to_string(v)).unwrap_or_default();
                 let to = args.get(1).map(|v| iso.to_string(v)).unwrap_or_default();
+                if let Some(JsValue::Object(re_id)) = args.first() {
+                    if let Some(ObjectKind::RegExp { pattern, flags }) =
+                        iso.heap.get(*re_id).map(|o| &o.kind).cloned()
+                    {
+                        let pat = pattern.replace("\\/", "/");
+                        if flags.contains('g') {
+                            return Ok(Some(JsValue::Str(s.replace(&pat, &to))));
+                        } else {
+                            return Ok(Some(JsValue::Str(s.replacen(&pat, &to, 1))));
+                        }
+                    }
+                }
+                let from = args.first().map(|v| iso.to_string(v)).unwrap_or_default();
                 JsValue::Str(s.replacen(&from, &to, 1))
             }
             "replaceAll" => {
