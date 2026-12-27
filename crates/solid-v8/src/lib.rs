@@ -9,9 +9,12 @@
 //! - Solid-IR Compiler Tier (`SolidIrModule` -> `.solid-ir`, `.wasm`, and `SOLID01\0` `.solid`)
 
 pub mod ast;
+pub mod bigint;
 pub mod builtins;
 pub mod bytecode;
 pub mod heap;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod jit_arm64;
 pub mod lexer;
 pub mod parser;
 pub mod regex;
@@ -210,6 +213,68 @@ mod tests {
         assert_eq!(
             res.to_string_primitive(),
             r#"{"inst":true,"val":8,"replaced":"FOO:hello world","f32":3.5,"decoded":"honeycomb","args":10,"log":"body,inner,outer,rethrow_fin","threw":true}"#
+        );
+    }
+
+    #[test]
+    fn bigint_256_named_regex_and_jit_differential() {
+        let mut iso = Isolate::new(IsolateConfig::default()).unwrap();
+        let res = iso
+            .eval(
+                r##"
+                // 256-bit secp256k1 curve equation check + null loose equality
+                const p = 0xfffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2fn;
+                const Gx = 0x79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798n;
+                const Gy = 0x483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8n;
+                const onCurve = ((Gy * Gy) % p) === ((Gx * Gx * Gx + 7n) % p);
+                const zeroNotNull = !(0n == null) && !(0n == undefined) && (0n == 0);
+
+                // ES2018 named capture groups
+                const m = /^function (?<name>[a-zA-Z_]\w*)\((?<params>.*?)\)$/.exec("function balanceOf(address)");
+                const regexOk = m && m.groups.name === "balanceOf" && m.groups.params === "address";
+
+                // Differential test across JIT tier-up (warmup < 16 = interpreter, >= 16 = ARM64 JIT)
+                function prng(seed) {
+                    let t = seed + 0x6D2B79F5;
+                    t = Math.imul(t ^ (t >>> 15), t | 1);
+                    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+                    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+                }
+                let pInterp = 0, pJit = 0;
+                for (let i = 0; i < 12; i++) pInterp += prng(i);
+                for (let i = 0; i < 20; i++) prng(i); // force JIT tier-up
+                for (let i = 0; i < 12; i++) pJit += prng(i);
+
+                class Vec {
+                    constructor(x, y) { this.x = x; this.y = y; }
+                    get magSq() { return this.x * this.x + this.y * this.y; }
+                    dot(o) { return this.x * o.x + this.y * o.y; }
+                }
+                const v1 = new Vec(3, 4), v2 = new Vec(5, 12);
+                let dotSum = 0;
+                for (let i = 0; i < 40; i++) dotSum += v1.dot(v2);
+
+                const f32 = new Float32Array([1.5, 2.5, 3.5, 4.5]);
+                function sumTA(a) { let s = 0; for (let i = 0; i < a.length; i++) s += a[i]; return s; }
+                let taSum = 0;
+                for (let i = 0; i < 30; i++) taSum = sumTA(f32);
+
+                JSON.stringify({
+                    onCurve,
+                    zeroNotNull,
+                    regexOk,
+                    prngExact: pInterp === pJit,
+                    dotSum,
+                    taSum,
+                    rev: Uint8Array.from([1, 2, 3]).reverse().join(","),
+                });
+                "##,
+                "jit_diff.js",
+            )
+            .unwrap();
+        assert_eq!(
+            res.to_string_primitive(),
+            r#"{"onCurve":true,"zeroNotNull":true,"regexOk":true,"prngExact":true,"dotSum":2520,"taSum":12,"rev":"3,2,1"}"#
         );
     }
 }

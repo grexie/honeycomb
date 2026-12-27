@@ -165,10 +165,24 @@ fn parse_into(doc: &mut Document, root: NodeId, input: &str) {
                     }
                 }
 
-                // Implicitly close sibling <p> or <li> elements
+                // HTML5 §13.2.6.4 implicit element closing for <p>, <li>, <td>, <th>, <tr>, <dt>, <dd>, <option>
                 if tag == "p" && stack.last().map(|(_, t)| t.as_str()) == Some("p") {
                     stack.pop();
                 } else if tag == "li" && stack.last().map(|(_, t)| t.as_str()) == Some("li") {
+                    stack.pop();
+                } else if matches!(tag.as_str(), "td" | "th")
+                    && matches!(stack.last().map(|(_, t)| t.as_str()), Some("td" | "th"))
+                {
+                    stack.pop();
+                } else if tag == "tr" {
+                    while matches!(stack.last().map(|(_, t)| t.as_str()), Some("td" | "th" | "tr")) {
+                        stack.pop();
+                    }
+                } else if matches!(tag.as_str(), "dt" | "dd")
+                    && matches!(stack.last().map(|(_, t)| t.as_str()), Some("dt" | "dd"))
+                {
+                    stack.pop();
+                } else if tag == "option" && stack.last().map(|(_, t)| t.as_str()) == Some("option") {
                     stack.pop();
                 }
 

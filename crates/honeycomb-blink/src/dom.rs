@@ -584,15 +584,26 @@ impl Document {
         {
             return self.matches_selector_list(node, inner.trim());
         }
-        if let Some(inner) = pseudo.strip_prefix("nth-child(").and_then(|s| s.strip_suffix(')')) {
+        if let Some(inner) = pseudo
+            .strip_prefix("nth-child(")
+            .or_else(|| pseudo.strip_prefix("nth-of-type("))
+            .and_then(|s| s.strip_suffix(')'))
+        {
             let idx = self.element_index_in_parent(node);
-            return match inner.trim() {
+            let expr: String = inner.chars().filter(|c| !c.is_whitespace()).collect();
+            return match expr.as_str() {
                 "odd" | "2n+1" => idx % 2 == 1,
-                "even" | "2n" => idx % 2 == 0,
+                "even" | "2n" | "2n+2" => idx % 2 == 0,
+                "3n+1" => idx % 3 == 1,
+                "3n+2" => idx % 3 == 2,
+                "3n" | "3n+3" => idx % 3 == 0,
                 n => n.parse::<usize>().map(|k| k == idx).unwrap_or(false),
             };
         }
         match pseudo {
+            "link" | "any-link" => {
+                self.nodes[node].tag() == Some("a") && self.nodes[node].attr("href").is_some()
+            }
             "hover" => self.hovered_node == Some(node),
             "focus" | "focus-visible" => self.focused_node == Some(node),
             "root" | "host" => self.nodes[node].tag() == Some("html"),
@@ -686,7 +697,7 @@ pub fn is_void_tag(tag: &str) -> bool {
     )
 }
 
-fn read_css_ident(sel: &str, i: &mut usize) -> String {
+pub(crate) fn read_css_ident(sel: &str, i: &mut usize) -> String {
     let bytes = sel.as_bytes();
     let mut out = String::new();
     while *i < bytes.len() {
@@ -707,7 +718,7 @@ fn read_css_ident(sel: &str, i: &mut usize) -> String {
 }
 
 fn match_attr_expr(el: &DomNode, expr: &str) -> bool {
-    for (op, mode) in [("^=", 1), ("$=", 2), ("*=", 3), ("=", 0)] {
+    for (op, mode) in [("^=", 1), ("$=", 2), ("*=", 3), ("~=", 4), ("|=", 5), ("=", 0)] {
         if let Some(pos) = expr.find(op) {
             let name = expr[..pos].trim();
             let raw_val = expr[pos + op.len()..].trim();
@@ -718,6 +729,8 @@ fn match_attr_expr(el: &DomNode, expr: &str) -> bool {
                 1 => actual.starts_with(val),
                 2 => actual.ends_with(val),
                 3 => actual.contains(val),
+                4 => actual.split_whitespace().any(|w| w == val),
+                5 => actual == val || actual.starts_with(&format!("{val}-")),
                 _ => false,
             };
         }

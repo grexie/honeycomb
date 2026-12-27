@@ -1137,6 +1137,47 @@ impl Parser {
                         optional: false,
                     };
                 }
+                TokenKind::TemplateNoSub(s) => {
+                    let s = s.clone();
+                    self.bump();
+                    let quasis = Expr::Array(vec![ArrayElem::Expr(Expr::String(s))]);
+                    expr = Expr::Call {
+                        callee: Box::new(expr),
+                        args: vec![CallArg::Expr(quasis)],
+                        optional: false,
+                    };
+                }
+                TokenKind::TemplateHead(head) => {
+                    let head = head.clone();
+                    self.bump();
+                    let mut quasis = vec![ArrayElem::Expr(Expr::String(head))];
+                    let mut sub_args = Vec::new();
+                    loop {
+                        sub_args.push(CallArg::Expr(self.parse_expr()?));
+                        match self.bump().kind {
+                            TokenKind::TemplateMiddle(m) => {
+                                quasis.push(ArrayElem::Expr(Expr::String(m)));
+                            }
+                            TokenKind::TemplateTail(t) => {
+                                quasis.push(ArrayElem::Expr(Expr::String(t)));
+                                break;
+                            }
+                            other => {
+                                return Err(V8Error::SyntaxError(format!(
+                                    "expected template middle/tail, found {other:?}"
+                                )));
+                            }
+                        }
+                    }
+                    let mut call_args = Vec::with_capacity(1 + sub_args.len());
+                    call_args.push(CallArg::Expr(Expr::Array(quasis)));
+                    call_args.extend(sub_args);
+                    expr = Expr::Call {
+                        callee: Box::new(expr),
+                        args: call_args,
+                        optional: false,
+                    };
+                }
                 _ => break,
             }
         }
@@ -1151,6 +1192,7 @@ impl Parser {
             TokenKind::True => Ok(Expr::Bool(true)),
             TokenKind::False => Ok(Expr::Bool(false)),
             TokenKind::Number(n) => Ok(Expr::Number(n)),
+            TokenKind::BigInt(s) => Ok(Expr::BigInt(s)),
             TokenKind::String(s) => Ok(Expr::String(s)),
             TokenKind::Regex(p, f) => Ok(Expr::Regex(p, f)),
             TokenKind::This => Ok(Expr::This),

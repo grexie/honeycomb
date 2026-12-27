@@ -332,7 +332,12 @@ pub fn register_builtins(iso: &mut Isolate) -> Result<(), V8Error> {
     iso.set_global("JSON", JsValue::Object(json));
 
     // Object
-    let object_ctor = iso.alloc_object()?;
+    let object_ctor = iso.register_native("Object", |iso, _, args| {
+        match args.first() {
+            Some(JsValue::Object(id)) => Ok(JsValue::Object(*id)),
+            _ => Ok(JsValue::Object(iso.alloc_object()?)),
+        }
+    })?;
     iso.define_native_method(object_ctor, "keys", |iso, _, args| {
         let keys = match args.first() {
             Some(JsValue::Object(id)) => iso
@@ -458,9 +463,7 @@ pub fn register_builtins(iso: &mut Isolate) -> Result<(), V8Error> {
                 Some(JsValue::Object(p)) => Some(*p),
                 _ => None,
             };
-            if let Some(o) = iso.heap.get_mut(*id) {
-                o.prototype = proto;
-            }
+            iso.heap.set_prototype(*id, proto);
             return Ok(JsValue::Object(*id));
         }
         Ok(args.first().cloned().unwrap_or(JsValue::Undefined))
@@ -552,6 +555,7 @@ pub fn register_builtins(iso: &mut Isolate) -> Result<(), V8Error> {
                 Some(ObjectKind::Set(_)) => "[object Set]".into(),
                 Some(ObjectKind::Promise(_)) => "[object Promise]".into(),
                 Some(ObjectKind::Error { .. }) => "[object Error]".into(),
+                Some(ObjectKind::BigInt(_)) => "[object BigInt]".into(),
                 _ => "[object Object]".into(),
             },
         };
@@ -561,7 +565,25 @@ pub fn register_builtins(iso: &mut Isolate) -> Result<(), V8Error> {
     iso.set_global("Object", JsValue::Object(object_ctor));
 
     // Array
-    let array_ctor = iso.alloc_object()?;
+    let array_ctor = iso.register_native("Array", |iso, _, args| {
+        let elems = if args.len() == 1 {
+            match &args[0] {
+                JsValue::Smi(n) if *n >= 0 => vec![JsValue::Undefined; (*n as usize).min(4_000_000)],
+                JsValue::Number(n) if *n >= 0.0 && n.fract() == 0.0 && *n <= 4_000_000.0 => {
+                    vec![JsValue::Undefined; *n as usize]
+                }
+                v => vec![v.clone()],
+            }
+        } else {
+            args.to_vec()
+        };
+        let arr = iso.heap.alloc(ObjectKind::Array(elems), None)?;
+        Ok(JsValue::Object(arr))
+    })?;
+    iso.define_native_method(array_ctor, "of", |iso, _, args| {
+        let arr = iso.heap.alloc(ObjectKind::Array(args.to_vec()), None)?;
+        Ok(JsValue::Object(arr))
+    })?;
     iso.define_native_method(array_ctor, "isArray", |iso, _, args| {
         let is = match args.first() {
             Some(JsValue::Object(id)) => matches!(iso.heap.get(*id).map(|o| &o.kind), Some(ObjectKind::Array(_))),
@@ -619,7 +641,12 @@ pub fn register_builtins(iso: &mut Isolate) -> Result<(), V8Error> {
         Ok(JsValue::Object(arr))
     })?;
     let array_proto = iso.alloc_object()?;
-    for m in ["slice", "push", "pop", "shift", "unshift", "splice", "concat", "map", "filter", "forEach", "indexOf", "join", "includes", "every", "some", "find", "reduce"] {
+    for m in [
+        "slice", "push", "pop", "shift", "unshift", "splice", "concat", "map", "filter",
+        "forEach", "indexOf", "lastIndexOf", "join", "includes", "every", "some", "find",
+        "findIndex", "reduce", "reduceRight", "fill", "reverse", "sort", "at", "flat",
+        "flatMap", "keys", "values", "entries",
+    ] {
         let mn = m.to_string();
         iso.define_native_method(array_proto, m, move |iso, this, args| {
             Ok(dispatch_builtin_method(iso, &this, &mn, args)?.unwrap_or(JsValue::Undefined))
@@ -646,16 +673,60 @@ pub fn register_builtins(iso: &mut Isolate) -> Result<(), V8Error> {
     iso.set_global("RegExp", JsValue::Object(regexp_fn));
 
     // Number / String / Boolean / Error / Date / Map / Set / Promise constructors
-    let num_fn = iso.register_native("Number", |_iso, _this, args| {
-        Ok(JsValue::from_f64(args.first().map(|v| v.to_f64()).unwrap_or(0.0)))
+    let num_fn = iso.register_native("Number", |iso, _this, args| {
+        let v = match args.first() {
+            Some(JsValue::Object(oid)) => match iso.heap.get(*oid).map(|o| &o.kind) {
+                Some(ObjectKind::BigInt(bi)) => bi.to_f64(),
+                _ => JsValue::Object(*oid).to_f64(),
+            },
+            Some(other) => other.to_f64(),
+            None => 0.0,
+        };
+        Ok(JsValue::from_f64(v))
     })?;
     iso.define_native_method(num_fn, "isInteger", |_, _, a| {
-        let n = arg_f64(a, 0);
-        Ok(JsValue::Bool(n.is_finite() && n.fract() == 0.0))
+        let ok = match a.first() {
+            Some(JsValue::Smi(_)) => true,
+            Some(JsValue::Number(n)) => n.is_finite() && n.fract() == 0.0,
+            _ => false,
+        };
+        Ok(JsValue::Bool(ok))
+    })?;
+    iso.define_native_method(num_fn, "isSafeInteger", |_, _, a| {
+        let ok = match a.first() {
+            Some(JsValue::Smi(_)) => true,
+            Some(JsValue::Number(n)) => {
+                n.is_finite() && n.fract() == 0.0 && n.abs() <= 9007199254740991.0
+            }
+            _ => false,
+        };
+        Ok(JsValue::Bool(ok))
+    })?;
+    iso.define_native_method(num_fn, "isFinite", |_, _, a| {
+        let ok = match a.first() {
+            Some(JsValue::Smi(_)) => true,
+            Some(JsValue::Number(n)) => n.is_finite(),
+            _ => false,
+        };
+        Ok(JsValue::Bool(ok))
     })?;
     iso.define_native_method(num_fn, "isNaN", |_, _, a| {
         Ok(JsValue::Bool(matches!(a.first(), Some(JsValue::Number(n)) if n.is_nan())))
     })?;
+    if let Some(pi) = iso.heap.get_property(global, "parseInt") {
+        iso.heap.set_property(num_fn, "parseInt", pi);
+    }
+    if let Some(pf) = iso.heap.get_property(global, "parseFloat") {
+        iso.heap.set_property(num_fn, "parseFloat", pf);
+    }
+    iso.heap.set_property(num_fn, "MAX_SAFE_INTEGER", JsValue::Number(9007199254740991.0));
+    iso.heap.set_property(num_fn, "MIN_SAFE_INTEGER", JsValue::Number(-9007199254740991.0));
+    iso.heap.set_property(num_fn, "EPSILON", JsValue::Number(f64::EPSILON));
+    iso.heap.set_property(num_fn, "MAX_VALUE", JsValue::Number(f64::MAX));
+    iso.heap.set_property(num_fn, "MIN_VALUE", JsValue::Number(5e-324));
+    iso.heap.set_property(num_fn, "NaN", JsValue::Number(f64::NAN));
+    iso.heap.set_property(num_fn, "POSITIVE_INFINITY", JsValue::Number(f64::INFINITY));
+    iso.heap.set_property(num_fn, "NEGATIVE_INFINITY", JsValue::Number(f64::NEG_INFINITY));
     iso.set_global("Number", JsValue::Object(num_fn));
 
     let str_fn = iso.register_native("String", |iso, _this, args| {
@@ -1158,6 +1229,103 @@ pub fn register_builtins(iso: &mut Isolate) -> Result<(), V8Error> {
         })?;
     }
 
+    // BigInt & Web Crypto basics (`BigInt`, `crypto.getRandomValues`, `crypto.randomUUID`)
+    let bigint_fn = iso.register_native("BigInt", |iso, _, args| {
+        let v = args.first().cloned().unwrap_or(JsValue::Smi(0));
+        let bi = match v {
+            JsValue::Object(oid) => match iso.heap.get(oid).map(|o| &o.kind) {
+                Some(ObjectKind::BigInt(_)) => return Ok(JsValue::Object(oid)),
+                _ => {
+                    let s = iso.to_string(&JsValue::Object(oid));
+                    crate::bigint::JsBigInt::parse(&s).unwrap_or_else(crate::bigint::JsBigInt::zero)
+                }
+            },
+            JsValue::Smi(i) => crate::bigint::JsBigInt::from_i64(i as i64),
+            JsValue::Number(n) => crate::bigint::JsBigInt::from_f64(n),
+            JsValue::Bool(b) => crate::bigint::JsBigInt::from_i64(if b { 1 } else { 0 }),
+            _ => {
+                let s = iso.to_string(&v);
+                crate::bigint::JsBigInt::parse(&s).unwrap_or_else(crate::bigint::JsBigInt::zero)
+            }
+        };
+        let oid = iso.heap.alloc(ObjectKind::BigInt(bi), None)?;
+        Ok(JsValue::Object(oid))
+    })?;
+    iso.define_native_method(bigint_fn, "asUintN", |iso, _, args| {
+        let bits = args.first().map(|v| v.to_u32() as usize).unwrap_or(64).min(65536);
+        let bi = match args.get(1) {
+            Some(JsValue::Object(oid)) => match iso.heap.get(*oid).map(|o| &o.kind) {
+                Some(ObjectKind::BigInt(b)) => b.as_uint_n(bits),
+                _ => crate::bigint::JsBigInt::zero(),
+            },
+            Some(v) => crate::bigint::JsBigInt::from_f64(v.to_f64()).as_uint_n(bits),
+            None => crate::bigint::JsBigInt::zero(),
+        };
+        let oid = iso.heap.alloc(ObjectKind::BigInt(bi), None)?;
+        Ok(JsValue::Object(oid))
+    })?;
+    iso.define_native_method(bigint_fn, "asIntN", |iso, _, args| {
+        let bits = args.first().map(|v| v.to_u32() as usize).unwrap_or(64).min(65536);
+        let bi = match args.get(1) {
+            Some(JsValue::Object(oid)) => match iso.heap.get(*oid).map(|o| &o.kind) {
+                Some(ObjectKind::BigInt(b)) => b.as_int_n(bits),
+                _ => crate::bigint::JsBigInt::zero(),
+            },
+            Some(v) => crate::bigint::JsBigInt::from_f64(v.to_f64()).as_int_n(bits),
+            None => crate::bigint::JsBigInt::zero(),
+        };
+        let oid = iso.heap.alloc(ObjectKind::BigInt(bi), None)?;
+        Ok(JsValue::Object(oid))
+    })?;
+    iso.set_global("BigInt", JsValue::Object(bigint_fn));
+
+    let crypto_obj = iso.alloc_object()?;
+    iso.define_native_method(crypto_obj, "getRandomValues", |iso, _, args| {
+        let Some(JsValue::Object(oid)) = args.first() else {
+            return Ok(JsValue::Undefined);
+        };
+        let oid = *oid;
+        if let Some(ObjectKind::TypedArray {
+            kind,
+            buffer,
+            byte_offset,
+            length,
+        }) = iso.heap.get(oid).map(|o| &o.kind).cloned()
+        {
+            let byte_len = length * kind.bytes_per_element();
+            let mut rnd = Vec::with_capacity(byte_len);
+            for _ in 0..byte_len {
+                rnd.push((iso.next_random() * 256.0) as u8);
+            }
+            if let Some(ObjectKind::ArrayBuffer(buf)) = iso.heap.get(buffer).map(|o| &o.kind) {
+                let mut b = buf.borrow_mut();
+                let end = (byte_offset + byte_len).min(b.len());
+                if byte_offset < end {
+                    b[byte_offset..end].copy_from_slice(&rnd[..(end - byte_offset)]);
+                }
+            }
+        }
+        Ok(JsValue::Object(oid))
+    })?;
+    iso.define_native_method(crypto_obj, "randomUUID", |iso, _, _| {
+        let mut bytes = [0u8; 16];
+        for b in &mut bytes {
+            *b = (iso.next_random() * 256.0) as u8;
+        }
+        bytes[6] = (bytes[6] & 0x0f) | 0x40;
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+        Ok(JsValue::Str(format!(
+            "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+            bytes[0], bytes[1], bytes[2], bytes[3],
+            bytes[4], bytes[5], bytes[6], bytes[7],
+            bytes[8], bytes[9], bytes[10], bytes[11],
+            bytes[12], bytes[13], bytes[14], bytes[15]
+        )))
+    })?;
+    let subtle_obj = iso.alloc_object()?;
+    iso.heap.set_property(crypto_obj, "subtle", JsValue::Object(subtle_obj));
+    iso.set_global("crypto", JsValue::Object(crypto_obj));
+
     // URL constructor & Error subclasses
     let url_fn = iso.register_native("URL", |iso, _, args| {
         let raw = args.first().map(|v| iso.to_string(v)).unwrap_or_default();
@@ -1241,7 +1409,7 @@ pub fn register_builtins(iso: &mut Isolate) -> Result<(), V8Error> {
         iso.set_global(err_name, JsValue::Object(efn));
     }
 
-    // String.prototype / Function.prototype / decodeURI / encodeURI / self
+    // String.prototype / String.raw / Function.prototype / decodeURI / encodeURI / self
     if let JsValue::Object(sfn) = iso.get_global("String") {
         let sp = iso.alloc_object()?;
         iso.define_native_method(sp, "trimStart", |iso, this, _| Ok(JsValue::Str(iso.to_string(&this).trim_start().into())))?;
@@ -1249,9 +1417,69 @@ pub fn register_builtins(iso: &mut Isolate) -> Result<(), V8Error> {
         iso.define_native_method(sp, "trimEnd", |iso, this, _| Ok(JsValue::Str(iso.to_string(&this).trim_end().into())))?;
         iso.define_native_method(sp, "trimRight", |iso, this, _| Ok(JsValue::Str(iso.to_string(&this).trim_end().into())))?;
         iso.heap.set_property(sfn, "prototype", JsValue::Object(sp));
+        iso.define_native_method(sfn, "raw", |iso, _, args| {
+            let Some(JsValue::Object(tpl_id)) = args.first() else {
+                return Ok(JsValue::Str(String::new()));
+            };
+            let raw_arr_id = match iso.heap.get_property(*tpl_id, "raw") {
+                Some(JsValue::Object(rid)) => rid,
+                _ => *tpl_id,
+            };
+            let quasis = match iso.heap.get(raw_arr_id).map(|o| &o.kind) {
+                Some(ObjectKind::Array(elems)) => elems.clone(),
+                _ => Vec::new(),
+            };
+            let mut out = String::new();
+            for (i, q) in quasis.iter().enumerate() {
+                out.push_str(&iso.to_string(q));
+                if i + 1 < quasis.len() {
+                    if let Some(sub) = args.get(i + 1) {
+                        out.push_str(&iso.to_string(sub));
+                    }
+                }
+            }
+            Ok(JsValue::Str(out))
+        })?;
     }
     let fn_ctor = iso.register_native("Function", |_, _, _| Ok(JsValue::Undefined))?;
     let fn_proto = iso.alloc_object()?;
+    iso.define_native_method(fn_proto, "toString", |iso, this, _| {
+        let name = match this {
+            JsValue::Object(oid) => match iso.heap.get(oid).map(|o| &o.kind) {
+                Some(ObjectKind::NativeFunction { name, .. }) => format!("function {name}() {{ [native code] }}"),
+                Some(ObjectKind::Function(c)) => format!("function {}() {{ [bytecode] }}", c.chunk.name),
+                _ => iso.to_string(&this),
+            },
+            _ => iso.to_string(&this),
+        };
+        Ok(JsValue::Str(name))
+    })?;
+    iso.define_native_method(fn_proto, "call", |iso, this, args| {
+        let this_arg = args.first().cloned().unwrap_or(JsValue::Undefined);
+        let call_args = if args.len() > 1 { &args[1..] } else { &[] };
+        iso.call_value(this, this_arg, call_args)
+    })?;
+    iso.define_native_method(fn_proto, "apply", |iso, this, args| {
+        let this_arg = args.first().cloned().unwrap_or(JsValue::Undefined);
+        let call_args = match args.get(1) {
+            Some(JsValue::Object(aid)) => match iso.heap.get(*aid).map(|o| &o.kind) {
+                Some(ObjectKind::Array(v)) => v.clone(),
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        };
+        iso.call_value(this, this_arg, &call_args)
+    })?;
+    iso.define_native_method(fn_proto, "bind", |iso, this, args| {
+        let bound_this = args.first().cloned().unwrap_or(JsValue::Undefined);
+        let bound_prefix: Vec<JsValue> = if args.len() > 1 { args[1..].to_vec() } else { Vec::new() };
+        let fn_id = iso.register_native("bound", move |iso, _, call_args| {
+            let mut full = bound_prefix.clone();
+            full.extend_from_slice(call_args);
+            iso.call_value(this.clone(), bound_this.clone(), &full)
+        })?;
+        Ok(JsValue::Object(fn_id))
+    })?;
     iso.heap.set_property(fn_ctor, "prototype", JsValue::Object(fn_proto));
     iso.set_global("Function", JsValue::Object(fn_ctor));
 
@@ -1395,6 +1623,17 @@ pub fn dispatch_builtin_method(
                             let arr = iso.heap.alloc(ObjectKind::Array(vals), None)?;
                             iso.heap.set_property(arr, "index", JsValue::Smi(m.start_char as i32));
                             iso.heap.set_property(arr, "input", JsValue::Str(s));
+                            if !m.named_groups.is_empty() {
+                                let gobj = iso.alloc_object()?;
+                                for (k, v) in m.named_groups {
+                                    iso.heap.set_property(
+                                        gobj,
+                                        &k,
+                                        v.map(JsValue::Str).unwrap_or(JsValue::Undefined),
+                                    );
+                                }
+                                iso.heap.set_property(arr, "groups", JsValue::Object(gobj));
+                            }
                             return Ok(Some(JsValue::Object(arr)));
                         } else {
                             return Ok(Some(JsValue::Null));
@@ -1618,6 +1857,7 @@ pub fn dispatch_builtin_method(
         Some(ObjectKind::ArrayBuffer(_)) => 8,
         Some(ObjectKind::TypedArray { .. }) => 9,
         Some(ObjectKind::DataView { .. }) => 10,
+        Some(ObjectKind::BigInt(_)) => 11,
         _ => 0,
     };
 
@@ -1632,6 +1872,27 @@ pub fn dispatch_builtin_method(
         8 => dispatch_arraybuffer_method(iso, oid, method, args),
         9 => dispatch_typedarray_method(iso, oid, method, args),
         10 => dispatch_dataview_method(iso, oid, method, args),
+        11 => match method {
+            "toString" => {
+                let radix = args
+                    .first()
+                    .and_then(|v| {
+                        if matches!(v, JsValue::Undefined) {
+                            None
+                        } else {
+                            Some(v.to_i32().clamp(2, 36) as u32)
+                        }
+                    })
+                    .unwrap_or(10);
+                let s = match iso.heap.get(oid).map(|o| &o.kind) {
+                    Some(ObjectKind::BigInt(bi)) => bi.to_string_radix(radix),
+                    _ => "0".to_string(),
+                };
+                Ok(Some(JsValue::Str(s)))
+            }
+            "valueOf" => Ok(Some(JsValue::Object(oid))),
+            _ => Ok(None),
+        },
         _ => {
             if method == "hasOwnProperty" {
                 let key = args.first().map(|v| iso.to_string(v)).unwrap_or_default();
@@ -2080,6 +2341,28 @@ fn dispatch_array_method(
             }
             return Ok(Some(acc));
         }
+        "reduceRight" => {
+            let cb = args.first().cloned().unwrap_or(JsValue::Undefined);
+            let elems = match iso.heap.get(oid).map(|o| &o.kind) {
+                Some(ObjectKind::Array(v)) => v.clone(),
+                _ => Vec::new(),
+            };
+            let (mut acc, end) = if args.len() >= 2 {
+                (args[1].clone(), elems.len())
+            } else if !elems.is_empty() {
+                (elems[elems.len() - 1].clone(), elems.len() - 1)
+            } else {
+                return Err(V8Error::TypeError("Reduce of empty array with no initial value".into()));
+            };
+            for i in (0..end).rev() {
+                acc = iso.call_value(
+                    cb.clone(),
+                    JsValue::Undefined,
+                    &[acc, elems[i].clone(), JsValue::Smi(i as i32), JsValue::Object(oid)],
+                )?;
+            }
+            return Ok(Some(acc));
+        }
         "sort" => {
             let cmp = args.first().cloned();
             let mut elems = match iso.heap.get(oid).map(|o| &o.kind) {
@@ -2171,6 +2454,47 @@ fn dispatch_map_method(
             }
             Ok(Some(JsValue::Undefined))
         }
+        "forEach" => {
+            let cb = args.first().cloned().unwrap_or(JsValue::Undefined);
+            let this_arg = args.get(1).cloned().unwrap_or(JsValue::Undefined);
+            let entries = match iso.heap.get(oid).map(|o| &o.kind) {
+                Some(ObjectKind::Map(e)) => e.clone(),
+                _ => Vec::new(),
+            };
+            for (k, v) in entries {
+                iso.call_value(cb.clone(), this_arg.clone(), &[v, JsValue::Str(k), JsValue::Object(oid)])?;
+            }
+            Ok(Some(JsValue::Undefined))
+        }
+        "keys" => {
+            let ks: Vec<JsValue> = match iso.heap.get(oid).map(|o| &o.kind) {
+                Some(ObjectKind::Map(e)) => e.iter().map(|(k, _)| JsValue::Str(k.clone())).collect(),
+                _ => Vec::new(),
+            };
+            let arr = iso.heap.alloc(ObjectKind::Array(ks), None)?;
+            Ok(Some(JsValue::Object(arr)))
+        }
+        "values" => {
+            let vs: Vec<JsValue> = match iso.heap.get(oid).map(|o| &o.kind) {
+                Some(ObjectKind::Map(e)) => e.iter().map(|(_, v)| v.clone()).collect(),
+                _ => Vec::new(),
+            };
+            let arr = iso.heap.alloc(ObjectKind::Array(vs), None)?;
+            Ok(Some(JsValue::Object(arr)))
+        }
+        "entries" => {
+            let entries = match iso.heap.get(oid).map(|o| &o.kind) {
+                Some(ObjectKind::Map(e)) => e.clone(),
+                _ => Vec::new(),
+            };
+            let mut pairs = Vec::with_capacity(entries.len());
+            for (k, v) in entries {
+                let p = iso.heap.alloc(ObjectKind::Array(vec![JsValue::Str(k), v]), None)?;
+                pairs.push(JsValue::Object(p));
+            }
+            let arr = iso.heap.alloc(ObjectKind::Array(pairs), None)?;
+            Ok(Some(JsValue::Object(arr)))
+        }
         _ => Ok(None),
     }
 }
@@ -2213,6 +2537,39 @@ fn dispatch_set_method(
                 items.clear();
             }
             Ok(Some(JsValue::Undefined))
+        }
+        "forEach" => {
+            let cb = args.first().cloned().unwrap_or(JsValue::Undefined);
+            let this_arg = args.get(1).cloned().unwrap_or(JsValue::Undefined);
+            let items = match iso.heap.get(oid).map(|o| &o.kind) {
+                Some(ObjectKind::Set(v)) => v.clone(),
+                _ => Vec::new(),
+            };
+            for item in items {
+                iso.call_value(cb.clone(), this_arg.clone(), &[item.clone(), item, JsValue::Object(oid)])?;
+            }
+            Ok(Some(JsValue::Undefined))
+        }
+        "values" | "keys" => {
+            let items = match iso.heap.get(oid).map(|o| &o.kind) {
+                Some(ObjectKind::Set(v)) => v.clone(),
+                _ => Vec::new(),
+            };
+            let arr = iso.heap.alloc(ObjectKind::Array(items), None)?;
+            Ok(Some(JsValue::Object(arr)))
+        }
+        "entries" => {
+            let items = match iso.heap.get(oid).map(|o| &o.kind) {
+                Some(ObjectKind::Set(v)) => v.clone(),
+                _ => Vec::new(),
+            };
+            let mut pairs = Vec::with_capacity(items.len());
+            for item in items {
+                let p = iso.heap.alloc(ObjectKind::Array(vec![item.clone(), item]), None)?;
+                pairs.push(JsValue::Object(p));
+            }
+            let arr = iso.heap.alloc(ObjectKind::Array(pairs), None)?;
+            Ok(Some(JsValue::Object(arr)))
         }
         _ => Ok(None),
     }
@@ -2351,6 +2708,17 @@ fn dispatch_regexp_method(
             let arr = iso.heap.alloc(ObjectKind::Array(vals), None)?;
             iso.heap.set_property(arr, "index", JsValue::Smi(m.start_char as i32));
             iso.heap.set_property(arr, "input", JsValue::Str(input));
+            if !m.named_groups.is_empty() {
+                let gobj = iso.alloc_object()?;
+                for (k, v) in m.named_groups {
+                    iso.heap.set_property(
+                        gobj,
+                        &k,
+                        v.map(JsValue::Str).unwrap_or(JsValue::Undefined),
+                    );
+                }
+                iso.heap.set_property(arr, "groups", JsValue::Object(gobj));
+            }
             return Ok(Some(JsValue::Object(arr)));
         }
         if re.global {
@@ -2674,6 +3042,62 @@ fn dispatch_typedarray_method(
                 }
             }
             return Ok(Some(JsValue::Object(oid)));
+        }
+        "reverse" => {
+            if let Some(ObjectKind::ArrayBuffer(buf)) = iso.heap.get(buffer).map(|o| &o.kind) {
+                let mut bytes = buf.borrow_mut();
+                for i in 0..(length / 2) {
+                    let j = length - 1 - i;
+                    let a = byte_offset + i * bpe;
+                    let b = byte_offset + j * bpe;
+                    if b + bpe <= bytes.len() {
+                        for k in 0..bpe {
+                            bytes.swap(a + k, b + k);
+                        }
+                    }
+                }
+            }
+            return Ok(Some(JsValue::Object(oid)));
+        }
+        "every" | "some" | "reduce" => {
+            let cb = args.first().cloned().unwrap_or(JsValue::Undefined);
+            let vals: Vec<JsValue> = if let Some(ObjectKind::ArrayBuffer(buf)) =
+                iso.heap.get(buffer).map(|o| &o.kind)
+            {
+                let bytes = buf.borrow();
+                (0..length).map(|i| kind.read(&bytes, byte_offset, i)).collect()
+            } else {
+                Vec::new()
+            };
+            if method == "every" {
+                for (i, v) in vals.into_iter().enumerate() {
+                    let r = iso.call_value(cb.clone(), JsValue::Undefined, &[v, JsValue::Smi(i as i32), JsValue::Object(oid)])?;
+                    if !r.to_bool() {
+                        return Ok(Some(JsValue::Bool(false)));
+                    }
+                }
+                return Ok(Some(JsValue::Bool(true)));
+            } else if method == "some" {
+                for (i, v) in vals.into_iter().enumerate() {
+                    let r = iso.call_value(cb.clone(), JsValue::Undefined, &[v, JsValue::Smi(i as i32), JsValue::Object(oid)])?;
+                    if r.to_bool() {
+                        return Ok(Some(JsValue::Bool(true)));
+                    }
+                }
+                return Ok(Some(JsValue::Bool(false)));
+            } else {
+                let (mut acc, start) = if args.len() >= 2 {
+                    (args[1].clone(), 0)
+                } else if !vals.is_empty() {
+                    (vals[0].clone(), 1)
+                } else {
+                    return Err(V8Error::TypeError("Reduce of empty TypedArray".into()));
+                };
+                for (i, v) in vals.into_iter().enumerate().skip(start) {
+                    acc = iso.call_value(cb.clone(), JsValue::Undefined, &[acc, v, JsValue::Smi(i as i32), JsValue::Object(oid)])?;
+                }
+                return Ok(Some(acc));
+            }
         }
         "copyWithin" => {
             let len = length as i32;

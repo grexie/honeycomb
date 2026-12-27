@@ -6,6 +6,7 @@ use crate::value::V8Error;
 pub enum TokenKind {
     // Literals
     Number(f64),
+    BigInt(String),
     String(String),
     TemplateNoSub(String),
     TemplateHead(String),
@@ -155,6 +156,7 @@ impl<'a> Lexer<'a> {
             self.last_can_divide = matches!(
                 tok.kind,
                 TokenKind::Number(_)
+                    | TokenKind::BigInt(_)
                     | TokenKind::String(_)
                     | TokenKind::TemplateNoSub(_)
                     | TokenKind::TemplateTail(_)
@@ -203,6 +205,22 @@ impl<'a> Lexer<'a> {
                     self.bump();
                 } else if b == b' ' || b == b'\t' || b == 0x0b || b == 0x0c {
                     self.bump();
+                } else if b >= 0x80 {
+                    // ECMAScript Unicode whitespace (NBSP \u00A0, BOM \uFEFF, LS \u2028, PS \u2029, etc.)
+                    if let Ok(s) = std::str::from_utf8(&self.src[self.pos..]) {
+                        if let Some(ch) = s.chars().next() {
+                            if ch == '\u{2028}' || ch == '\u{2029}' {
+                                saw_nl = true;
+                                self.line += 1;
+                                self.pos += ch.len_utf8();
+                                continue;
+                            } else if ch == '\u{FEFF}' || ch.is_whitespace() {
+                                self.pos += ch.len_utf8();
+                                continue;
+                            }
+                        }
+                    }
+                    break;
                 } else {
                     break;
                 }
@@ -414,7 +432,7 @@ impl<'a> Lexer<'a> {
         Err(V8Error::SyntaxError("unterminated regular expression".into()))
     }
 
-    fn read_number(&mut self, first: u8) -> Result<f64, V8Error> {
+    fn read_number_tok(&mut self, first: u8) -> Result<TokenKind, V8Error> {
         let start = self.pos - 1;
         if first == b'0' {
             match self.peek() {
@@ -433,9 +451,24 @@ impl<'a> Lexer<'a> {
                         .chars()
                         .filter(|&c| c != '_')
                         .collect();
-                    return i64::from_str_radix(&s, 16)
-                        .map(|v| v as f64)
-                        .map_err(|_| V8Error::SyntaxError(format!("invalid hex literal 0x{s}")));
+                    if self.peek() == Some(b'n') {
+                        self.bump();
+                        return Ok(TokenKind::BigInt(format!("0x{s}")));
+                    }
+                    if s.is_empty() {
+                        return Err(V8Error::SyntaxError("invalid hex literal 0x".into()));
+                    }
+                    if let Ok(v) = u64::from_str_radix(&s, 16) {
+                        return Ok(TokenKind::Number(v as f64));
+                    }
+                    let mut val = 0.0f64;
+                    for ch in s.chars() {
+                        let d = ch.to_digit(16).ok_or_else(|| {
+                            V8Error::SyntaxError(format!("invalid hex literal 0x{s}"))
+                        })?;
+                        val = val * 16.0 + d as f64;
+                    }
+                    return Ok(TokenKind::Number(val));
                 }
                 Some(b'b' | b'B') => {
                     self.bump();
@@ -452,9 +485,24 @@ impl<'a> Lexer<'a> {
                         .chars()
                         .filter(|&c| c != '_')
                         .collect();
-                    return i64::from_str_radix(&s, 2)
-                        .map(|v| v as f64)
-                        .map_err(|_| V8Error::SyntaxError(format!("invalid binary literal 0b{s}")));
+                    if self.peek() == Some(b'n') {
+                        self.bump();
+                        return Ok(TokenKind::BigInt(format!("0b{s}")));
+                    }
+                    if s.is_empty() {
+                        return Err(V8Error::SyntaxError("invalid binary literal 0b".into()));
+                    }
+                    if let Ok(v) = u64::from_str_radix(&s, 2) {
+                        return Ok(TokenKind::Number(v as f64));
+                    }
+                    let mut val = 0.0f64;
+                    for ch in s.chars() {
+                        let d = ch.to_digit(2).ok_or_else(|| {
+                            V8Error::SyntaxError(format!("invalid binary literal 0b{s}"))
+                        })?;
+                        val = val * 2.0 + d as f64;
+                    }
+                    return Ok(TokenKind::Number(val));
                 }
                 Some(b'o' | b'O') => {
                     self.bump();
@@ -471,9 +519,24 @@ impl<'a> Lexer<'a> {
                         .chars()
                         .filter(|&c| c != '_')
                         .collect();
-                    return i64::from_str_radix(&s, 8)
-                        .map(|v| v as f64)
-                        .map_err(|_| V8Error::SyntaxError(format!("invalid octal literal 0o{s}")));
+                    if self.peek() == Some(b'n') {
+                        self.bump();
+                        return Ok(TokenKind::BigInt(format!("0o{s}")));
+                    }
+                    if s.is_empty() {
+                        return Err(V8Error::SyntaxError("invalid octal literal 0o".into()));
+                    }
+                    if let Ok(v) = u64::from_str_radix(&s, 8) {
+                        return Ok(TokenKind::Number(v as f64));
+                    }
+                    let mut val = 0.0f64;
+                    for ch in s.chars() {
+                        let d = ch.to_digit(8).ok_or_else(|| {
+                            V8Error::SyntaxError(format!("invalid octal literal 0o{s}"))
+                        })?;
+                        val = val * 8.0 + d as f64;
+                    }
+                    return Ok(TokenKind::Number(val));
                 }
                 _ => {}
             }
@@ -518,14 +581,21 @@ impl<'a> Lexer<'a> {
         // Optional BigInt suffix `n`
         if self.peek() == Some(b'n') {
             self.bump();
+            let s: String = std::str::from_utf8(&self.src[start..self.pos])
+                .unwrap_or("0")
+                .trim_end_matches('n')
+                .chars()
+                .filter(|&c| c != '_')
+                .collect();
+            return Ok(TokenKind::BigInt(s));
         }
         let s: String = std::str::from_utf8(&self.src[start..self.pos])
             .unwrap_or("0")
-            .trim_end_matches('n')
             .chars()
             .filter(|&c| c != '_')
             .collect();
         s.parse::<f64>()
+            .map(TokenKind::Number)
             .map_err(|_| V8Error::SyntaxError(format!("invalid number literal '{s}'")))
     }
 
@@ -588,8 +658,7 @@ impl<'a> Lexer<'a> {
                     self.pos += 2;
                     TokenKind::DotDotDot
                 } else if self.peek().map(|c| c.is_ascii_digit()).unwrap_or(false) {
-                    let n = self.read_number(b'.')?;
-                    TokenKind::Number(n)
+                    self.read_number_tok(b'.')?
                 } else {
                     TokenKind::Dot
                 }
@@ -771,18 +840,45 @@ impl<'a> Lexer<'a> {
             },
             b'\'' | b'"' => TokenKind::String(self.read_string(b)?),
             b'`' => self.read_template_part(true)?,
-            b'0'..=b'9' => TokenKind::Number(self.read_number(b)?),
-            c if c.is_ascii_alphabetic() || c == b'_' || c == b'$' => {
-                let start = self.pos - 1;
+            b'0'..=b'9' => self.read_number_tok(b)?,
+            c if c.is_ascii_alphabetic() || c == b'_' || c == b'$' || c == b'\\' || c >= 0x80 => {
+                let mut word = String::new();
+                if c == b'\\' {
+                    word.push_str(&self.read_escape());
+                } else if c >= 0x80 {
+                    let start = self.pos - 1;
+                    if let Ok(s) = std::str::from_utf8(&self.src[start..]) {
+                        if let Some(ch) = s.chars().next() {
+                            word.push(ch);
+                            self.pos = start + ch.len_utf8();
+                        }
+                    }
+                } else {
+                    word.push(c as char);
+                }
                 while let Some(n) = self.peek() {
                     if n.is_ascii_alphanumeric() || n == b'_' || n == b'$' {
+                        word.push(n as char);
                         self.bump();
+                    } else if n == b'\\' {
+                        self.bump();
+                        word.push_str(&self.read_escape());
+                    } else if n >= 0x80 {
+                        if let Ok(s) = std::str::from_utf8(&self.src[self.pos..]) {
+                            if let Some(ch) = s.chars().next() {
+                                if !ch.is_whitespace() && ch != '\u{FEFF}' && ch != '\u{2028}' && ch != '\u{2029}' {
+                                    word.push(ch);
+                                    self.pos += ch.len_utf8();
+                                    continue;
+                                }
+                            }
+                        }
+                        break;
                     } else {
                         break;
                     }
                 }
-                let word = std::str::from_utf8(&self.src[start..self.pos]).unwrap_or("");
-                match word {
+                match word.as_str() {
                     "var" => TokenKind::Var,
                     "let" => TokenKind::Let,
                     "const" => TokenKind::Const,

@@ -1,8 +1,8 @@
 //! Blink LayoutNG-inspired Layout Engine (Block, Inline, Flexbox, Grid, Positioned, Hit-Testing).
 
 use crate::css::{
-    AlignItems, ComputedStyle, Display, FlexDirection, GridTrack, JustifyContent, Length, Position,
-    TextAlign, TextTransform,
+    AlignItems, ComputedStyle, Display, FlexDirection, FloatMode, GridTrack, JustifyContent,
+    Length, Position, TextAlign, TextTransform,
 };
 use crate::dom::{Document, NodeId, NodeKind};
 use honeycomb_skia::{SkFont, SkImage, SkRect};
@@ -62,7 +62,23 @@ pub fn build_layout(
 ) -> LayoutBox {
     let start = doc.find_first_tag("body").or_else(|| doc.find_first_tag("html")).unwrap_or(0);
     let root_cb = SkRect::from_xywh(0.0, 0.0, viewport_w, viewport_h);
-    layout_node(doc, styles, images, start, 0.0, 0.0, viewport_w, viewport_h, root_cb, viewport_w, viewport_h)
+    layout_node(doc, styles, images, start, 0.0, 0.0, viewport_w, Some(viewport_h), root_cb, viewport_w, viewport_h)
+}
+
+/// Resolves a CSS height Length per CSS2.1 §10.5: percentage heights against an auto-height
+/// (indefinite) containing block compute to `None` (`auto`), while explicit `px`/`vh` lengths always resolve.
+fn resolve_height_len(len: &Length, definite_ref_h: Option<f32>) -> Option<f32> {
+    match len {
+        Length::Auto => None,
+        Length::Px(v) => Some(*v),
+        Length::Percent(p) => definite_ref_h.map(|r| r * (*p / 100.0)),
+        Length::Calc {
+            expr,
+            font_size,
+            vw,
+            vh,
+        } => definite_ref_h.map(|r| crate::css::eval_math_expr_with_ref(expr, *font_size, *vw, *vh, r)),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -74,16 +90,18 @@ fn layout_node(
     origin_x: f32,
     origin_y: f32,
     avail_w: f32,
-    avail_h: f32,
+    definite_avail_h: Option<f32>,
     cb: SkRect,
     vw: f32,
     vh: f32,
 ) -> LayoutBox {
     let st = &styles[node_id];
-    let pad_l = st.padding[3];
-    let pad_r = st.padding[1];
-    let pad_t = st.padding[0];
-    let pad_b = st.padding[2];
+    let is_abs = matches!(st.position, Position::Absolute | Position::Fixed);
+    let ref_w = if is_abs { cb.width } else { avail_w };
+    let pad_t = st.padding_pct[0].map(|p| ref_w * p / 100.0).unwrap_or(st.padding[0]);
+    let pad_r = st.padding_pct[1].map(|p| ref_w * p / 100.0).unwrap_or(st.padding[1]);
+    let pad_b = st.padding_pct[2].map(|p| ref_w * p / 100.0).unwrap_or(st.padding[2]);
+    let pad_l = st.padding_pct[3].map(|p| ref_w * p / 100.0).unwrap_or(st.padding[3]);
     let bw_l = st.border_width[3];
     let bw_r = st.border_width[1];
     let bw_t = st.border_width[0];
@@ -91,9 +109,14 @@ fn layout_node(
     let horiz_extra = pad_l + pad_r + bw_l + bw_r;
     let vert_extra = pad_t + pad_b + bw_t + bw_b;
 
-    let is_abs = matches!(st.position, Position::Absolute | Position::Fixed);
-    let ref_w = if is_abs { cb.width } else { avail_w };
-    let ref_h = if is_abs { cb.height } else { avail_h };
+    let definite_ref_h = if st.position == Position::Fixed {
+        Some(vh)
+    } else if is_abs {
+        if cb.height > 0.0 { Some(cb.height) } else { None }
+    } else {
+        definite_avail_h
+    };
+    let ref_h_fallback = definite_ref_h.unwrap_or(vh);
 
     let is_img = doc.nodes[node_id].tag() == Some("img");
     let mut box_w = match st.width.resolve(ref_w) {
@@ -168,16 +191,27 @@ fn layout_node(
     let content_y = box_y + bw_t + pad_t;
     let content_w = (box_w - horiz_extra).max(0.0);
 
-    // Pre-resolve explicit height so absolute children inside this box know the containing block height
-    let explicit_h = st.height.resolve(ref_h).map(|h| {
-        if st.box_sizing_border_box { h } else { h + vert_extra }
-    });
+    // Pre-resolve explicit height per CSS2.1 §10.5 (percent height on indefinite parent is auto)
+    let explicit_h = resolve_height_len(&st.height, definite_ref_h)
+        .map(|h| {
+            if st.box_sizing_border_box { h.max(vert_extra) } else { h + vert_extra }
+        })
+        .or_else(|| {
+            st.aspect_ratio.and_then(|ar| {
+                if ar > 0.0 && box_w > 0.0 {
+                    Some((box_w / ar).max(vert_extra))
+                } else {
+                    None
+                }
+            })
+        });
+    let inner_definite_h = explicit_h.map(|h| (h - vert_extra).max(0.0));
     let child_cb = if st.position != Position::Static {
         SkRect::from_xywh(
             box_x,
             box_y,
             box_w,
-            explicit_h.unwrap_or(ref_h),
+            explicit_h.unwrap_or(0.0),
         )
     } else {
         cb
@@ -238,21 +272,21 @@ fn layout_node(
                     (attr_w.unwrap_or(0.0), attr_h.unwrap_or(0.0))
                 };
                 if iw > 0.0 && ih > 0.0 {
-                    let target_w = st
-                        .width
-                        .resolve(ref_w)
+                    let css_w = st.width.resolve(ref_w);
+                    let css_h = resolve_height_len(&st.height, definite_ref_h);
+                    let mut target_w = css_w
                         .or(attr_w)
                         .unwrap_or_else(|| iw.min(content_w.max(iw)));
-                    let target_w = if let Some(mw) = st.max_width.resolve(ref_w) {
-                        target_w.min(mw)
+                    if let Some(mw) = st.max_width.resolve(ref_w) {
+                        target_w = target_w.min(mw);
+                    }
+                    let target_h = if let Some(ch) = css_h {
+                        ch
+                    } else if css_w.is_some() || st.max_width != Length::Auto {
+                        target_w * (ih / iw)
                     } else {
-                        target_w
+                        attr_h.unwrap_or_else(|| target_w * (ih / iw))
                     };
-                    let target_h = st
-                        .height
-                        .resolve(ref_h)
-                        .or(attr_h)
-                        .unwrap_or_else(|| target_w * (ih / iw));
                     box_w = target_w + horiz_extra;
                     content_h = target_h;
                 }
@@ -260,14 +294,14 @@ fn layout_node(
                 let attr_w = doc.nodes[node_id].attr("width").and_then(|s| s.trim_end_matches("px").parse::<f32>().ok());
                 let attr_h = doc.nodes[node_id].attr("height").and_then(|s| s.trim_end_matches("px").parse::<f32>().ok());
                 let target_w = st.width.resolve(ref_w).or(attr_w).unwrap_or(24.0);
-                let target_h = st.height.resolve(ref_h).or(attr_h).unwrap_or(target_w);
+                let target_h = resolve_height_len(&st.height, definite_ref_h).or(attr_h).unwrap_or(target_w);
                 box_w = target_w + horiz_extra;
                 content_h = target_h;
             } else if tag == "canvas" {
                 let attr_w = doc.nodes[node_id].attr("width").and_then(|s| s.parse::<f32>().ok());
                 let attr_h = doc.nodes[node_id].attr("height").and_then(|s| s.parse::<f32>().ok());
                 let target_w = st.width.resolve(ref_w).or(attr_w).unwrap_or(300.0);
-                let target_h = st.height.resolve(ref_h).or(attr_h).unwrap_or(150.0);
+                let target_h = resolve_height_len(&st.height, definite_ref_h).or(attr_h).unwrap_or(150.0);
                 box_w = target_w + horiz_extra;
                 content_h = target_h;
             } else if tag == "input" {
@@ -304,19 +338,19 @@ fn layout_node(
                     Display::Flex => {
                         content_h = layout_flex(
                             doc, styles, images, &visible_children, st,
-                            content_x, content_y, content_w, explicit_h.unwrap_or(avail_h), explicit_h.map(|h| (h - vert_extra).max(0.0)), child_cb, vw, vh, &mut children,
+                            content_x, content_y, content_w, inner_definite_h, child_cb, vw, vh, &mut children,
                         );
                     }
-                    Display::Grid if !st.grid_cols.is_empty() => {
+                    Display::Grid if !st.grid_cols.is_empty() || !st.grid_template_areas.is_empty() => {
                         content_h = layout_grid(
                             doc, styles, images, &visible_children, st,
-                            content_x, content_y, content_w, explicit_h.unwrap_or(avail_h), child_cb, vw, vh, &mut children,
+                            content_x, content_y, content_w, inner_definite_h, child_cb, vw, vh, &mut children,
                         );
                     }
                     _ => {
                         content_h = layout_flow(
                             doc, styles, images, &visible_children, st,
-                            content_x, content_y, content_w, explicit_h.unwrap_or(avail_h), child_cb, vw, vh, &mut children,
+                            content_x, content_y, content_w, inner_definite_h, child_cb, vw, vh, &mut children,
                         );
                     }
                 }
@@ -326,12 +360,13 @@ fn layout_node(
     }
 
     let mut box_h = explicit_h.unwrap_or(content_h + vert_extra);
-    if let Some(min_h) = st.min_height.resolve(ref_h) {
+    if let Some(min_h) = resolve_height_len(&st.min_height, definite_ref_h) {
         box_h = box_h.max(min_h);
     }
-    if let Some(max_h) = st.max_height.resolve(ref_h) {
+    if let Some(max_h) = resolve_height_len(&st.max_height, definite_ref_h) {
         box_h = box_h.min(max_h);
     }
+    let _ = ref_h_fallback;
 
     // Bottom-anchored absolute positioning once height is known
     let mut final_box = LayoutBox {
@@ -368,7 +403,7 @@ fn layout_flow(
     cx: f32,
     cy: f32,
     cw: f32,
-    ah: f32,
+    definite_h: Option<f32>,
     cb: SkRect,
     vw: f32,
     vh: f32,
@@ -383,6 +418,10 @@ fn layout_flow(
     let mut inline_x = cx;
     let mut row_h = 0.0f32;
     let mut row_start_idx = out.len();
+    // Active CSS2.1 floats: (occupied_width_including_margin, bottom_y)
+    let mut right_float: Option<(f32, f32)> = None;
+    let mut left_float: Option<(f32, f32)> = None;
+    let mut max_float_bottom = cy;
 
     for &cid in kids {
         if doc.nodes[cid].tag() == Some("br") {
@@ -395,23 +434,99 @@ fn layout_flow(
         }
         let cst = &styles[cid];
         let is_abs = matches!(cst.position, Position::Absolute | Position::Fixed);
-        let is_inline = !is_abs && matches!(cst.display, Display::Inline | Display::InlineBlock);
+        let is_float = !is_abs && cst.float_mode != FloatMode::None;
 
-        if is_inline {
-            if let NodeKind::Text(ref t) = doc.nodes[cid].kind {
-                if t.trim().is_empty() && inline_x == cx {
-                    continue;
-                }
+        if cst.clear_float && !is_abs {
+            if let Some((_, rb)) = right_float {
+                cur_y = cur_y.max(rb);
+                right_float = None;
             }
-            let remaining = (cx + cw - inline_x).max(1.0);
-            let mut lb = layout_node(doc, styles, images, cid, inline_x, cur_y, remaining, ah, cb, vw, vh);
-            if inline_x > cx && inline_x + lb.rect.width > cx + cw + 1.0 {
+            if let Some((_, lb)) = left_float {
+                cur_y = cur_y.max(lb);
+                left_float = None;
+            }
+        }
+        if let Some((_, rb)) = right_float {
+            if cur_y >= rb {
+                right_float = None;
+            }
+        }
+        if let Some((_, lb)) = left_float {
+            if cur_y >= lb {
+                left_float = None;
+            }
+        }
+
+        if is_float {
+            if row_h > 0.0 {
                 align_inline_row(&mut out[row_start_idx..], cx, cw, parent_style.text_align);
                 cur_y += row_h;
                 inline_x = cx;
                 row_h = 0.0;
+            }
+            let max_fw = (cw * 0.48).max(1.0);
+            let float_avail = cst
+                .width
+                .resolve(cw)
+                .unwrap_or_else(|| {
+                    (estimate_intrinsic_width(doc, styles, images, cid, max_fw)
+                        + cst.padding[1]
+                        + cst.padding[3]
+                        + cst.border_width[1]
+                        + cst.border_width[3])
+                        .min(max_fw)
+                })
+                .min(cw);
+            let mut lb = layout_node(doc, styles, images, cid, cx, cur_y, float_avail, definite_h, cb, vw, vh);
+            if lb.rect.width < cw * 0.65 {
+                let fy_bottom = cur_y + lb.rect.height + cst.margin[0] + cst.margin[2];
+                max_float_bottom = max_float_bottom.max(fy_bottom);
+                if cst.float_mode == FloatMode::Right {
+                    let target_x = cx + cw - lb.rect.width - cst.margin[1];
+                    let dx = target_x - lb.rect.x;
+                    if dx.abs() > 0.5 {
+                        offset_layout_box(&mut lb, dx, 0.0);
+                    }
+                    let occ_w = lb.rect.width + cst.margin[1] + cst.margin[3].max(16.0);
+                    right_float = Some((occ_w, fy_bottom));
+                } else {
+                    let occ_w = lb.rect.width + cst.margin[3] + cst.margin[1].max(16.0);
+                    left_float = Some((occ_w, fy_bottom));
+                }
+                out.push(lb);
                 row_start_idx = out.len();
-                lb = layout_node(doc, styles, images, cid, inline_x, cur_y, cw, ah, cb, vw, vh);
+                continue;
+            } else {
+                cur_y += lb.rect.height + cst.margin[0] + cst.margin[2];
+                out.push(lb);
+                row_start_idx = out.len();
+                continue;
+            }
+        }
+
+        let eff_left = cx + left_float.map(|(w, _)| w).unwrap_or(0.0);
+        let eff_right_sub = right_float.map(|(w, _)| w).unwrap_or(0.0);
+        let eff_w = (cw - (eff_left - cx) - eff_right_sub).max(cw * 0.35);
+        if inline_x < eff_left {
+            inline_x = eff_left;
+        }
+        let is_inline = !is_abs && matches!(cst.display, Display::Inline | Display::InlineBlock);
+
+        if is_inline {
+            if let NodeKind::Text(ref t) = doc.nodes[cid].kind {
+                if t.trim().is_empty() && inline_x <= eff_left {
+                    continue;
+                }
+            }
+            let remaining = (eff_left + eff_w - inline_x).max(1.0);
+            let mut lb = layout_node(doc, styles, images, cid, inline_x, cur_y, remaining, definite_h, cb, vw, vh);
+            if inline_x > eff_left && inline_x + lb.rect.width > eff_left + eff_w + 1.0 {
+                align_inline_row(&mut out[row_start_idx..], eff_left, eff_w, parent_style.text_align);
+                cur_y += row_h;
+                inline_x = eff_left;
+                row_h = 0.0;
+                row_start_idx = out.len();
+                lb = layout_node(doc, styles, images, cid, inline_x, cur_y, eff_w, definite_h, cb, vw, vh);
             }
             let trailing_space = match &doc.nodes[cid].kind {
                 NodeKind::Text(t) if t.chars().last().map(|c| c.is_whitespace()).unwrap_or(false) => {
@@ -419,7 +534,7 @@ fn layout_flow(
                 }
                 _ => 0.0,
             };
-            let leading_space = if inline_x > cx {
+            let leading_space = if inline_x > eff_left {
                 match &doc.nodes[cid].kind {
                     NodeKind::Text(t) if t.chars().next().map(|c| c.is_whitespace()).unwrap_or(false) => {
                         SkFont::new(cst.font_size).char_advance(' ')
@@ -438,13 +553,27 @@ fn layout_flow(
             out.push(lb);
         } else {
             if row_h > 0.0 && !is_abs {
-                align_inline_row(&mut out[row_start_idx..], cx, cw, parent_style.text_align);
+                align_inline_row(&mut out[row_start_idx..], eff_left, eff_w, parent_style.text_align);
                 cur_y += row_h;
-                inline_x = cx;
+                inline_x = eff_left;
                 row_h = 0.0;
             }
-            let lb = layout_node(doc, styles, images, cid, cx, cur_y, cw, ah, cb, vw, vh);
+            let block_x = if is_abs { cx } else { eff_left };
+            let block_w = if is_abs { cw } else { eff_w };
+            let mut lb = layout_node(doc, styles, images, cid, block_x, cur_y, block_w, definite_h, cb, vw, vh);
             if !is_abs {
+                // Honor <center> centering of narrower block children (e.g. <center><table width="85%">)
+                if parent_style.text_align == TextAlign::Center
+                    && !cst.margin_left_auto
+                    && !cst.margin_right_auto
+                    && lb.rect.width < block_w - 1.0
+                    && doc.nodes[cid].tag() == Some("table")
+                {
+                    let dx = (block_x + (block_w - lb.rect.width) * 0.5) - lb.rect.x;
+                    if dx.abs() > 0.5 {
+                        offset_layout_box(&mut lb, dx, 0.0);
+                    }
+                }
                 cur_y += lb.rect.height + cst.margin[0] + cst.margin[2];
                 row_start_idx = out.len() + 1;
             }
@@ -455,7 +584,7 @@ fn layout_flow(
         align_inline_row(&mut out[row_start_idx..], cx, cw, parent_style.text_align);
         cur_y += row_h;
     }
-    (cur_y - cy).max(0.0)
+    (cur_y.max(max_float_bottom) - cy).max(0.0)
 }
 
 fn align_inline_row(row: &mut [LayoutBox], cx: f32, cw: f32, align: TextAlign) {
@@ -490,14 +619,13 @@ fn layout_flex(
     cx: f32,
     cy: f32,
     cw: f32,
-    ah: f32,
     definite_h: Option<f32>,
     cb: SkRect,
     vw: f32,
     vh: f32,
     out: &mut Vec<LayoutBox>,
 ) -> f32 {
-    let elem_kids: Vec<NodeId> = kids
+    let mut elem_kids: Vec<NodeId> = kids
         .iter()
         .copied()
         .filter(|&cid| {
@@ -507,6 +635,7 @@ fn layout_flex(
     if elem_kids.is_empty() {
         return 0.0;
     }
+    elem_kids.sort_by_key(|&cid| styles[cid].flex_order);
 
     match st.flex_direction {
         FlexDirection::Column => {
@@ -527,7 +656,7 @@ fn layout_flex(
                 } else {
                     cw
                 };
-                let mut lb = layout_node(doc, styles, images, cid, cx, cur_y, item_avail_w, ah, cb, vw, vh);
+                let mut lb = layout_node(doc, styles, images, cid, cx, cur_y, item_avail_w, definite_h, cb, vw, vh);
                 if !matches!(cst.position, Position::Absolute | Position::Fixed) {
                     if lb.rect.width < cw {
                         let dx = match st.align_items {
@@ -574,11 +703,27 @@ fn layout_flex(
         }
         FlexDirection::Row => {
             let gap = st.col_gap.max(st.gap);
-            let total_gaps = gap * (elem_kids.len().saturating_sub(1)) as f32;
-            let total_grow: f32 = elem_kids.iter().map(|&cid| styles[cid].flex_grow).sum();
-            let mut natural = Vec::with_capacity(elem_kids.len());
-            let mut used_w = 0.0f32;
+            let mut flow_kids = Vec::with_capacity(elem_kids.len());
+            let mut abs_kids = Vec::new();
             for &cid in &elem_kids {
+                if matches!(styles[cid].position, Position::Absolute | Position::Fixed) {
+                    abs_kids.push(cid);
+                } else {
+                    flow_kids.push(cid);
+                }
+            }
+            for cid in abs_kids {
+                let lb = layout_node(doc, styles, images, cid, cx, cy, cw, definite_h, cb, vw, vh);
+                out.push(lb);
+            }
+            if flow_kids.is_empty() {
+                return 0.0;
+            }
+            let total_gaps = gap * (flow_kids.len().saturating_sub(1)) as f32;
+            let total_grow: f32 = flow_kids.iter().map(|&cid| styles[cid].flex_grow).sum();
+            let mut natural = Vec::with_capacity(flow_kids.len());
+            let mut used_w = 0.0f32;
+            for &cid in &flow_kids {
                 let cst = &styles[cid];
                 let w = match cst.width.resolve(cw) {
                     Some(w) => w,
@@ -592,22 +737,28 @@ fn layout_flex(
                 natural.push(w);
                 used_w += w + cst.margin[1] + cst.margin[3];
             }
-            let free = (cw - total_gaps - used_w).max(0.0);
+            let avail_items_w = (cw - total_gaps).max(0.0);
+            let shrink_scale = if used_w > avail_items_w && used_w > 1.0 && !st.flex_wrap {
+                avail_items_w / used_w
+            } else {
+                1.0
+            };
+            let free = (avail_items_w - used_w).max(0.0);
 
-            let mut items = Vec::with_capacity(elem_kids.len());
+            let mut items = Vec::with_capacity(flow_kids.len());
             let mut max_h = 0.0f32;
-            for (i, &cid) in elem_kids.iter().enumerate() {
+            for (i, &cid) in flow_kids.iter().enumerate() {
                 let cst = &styles[cid];
                 let item_w = if total_grow > 0.0 && cst.flex_grow > 0.0 {
                     natural[i] + free * (cst.flex_grow / total_grow)
                 } else {
-                    natural[i].min(cw)
+                    (natural[i] * shrink_scale).min(cw)
                 };
-                let mut lb = layout_node(doc, styles, images, cid, cx, cy, item_w.max(1.0), ah, cb, vw, vh);
+                let mut lb = layout_node(doc, styles, images, cid, cx, cy, item_w.max(1.0), definite_h, cb, vw, vh);
                 if cst.flex_grow > 0.0 {
                     lb.rect.width = item_w;
                 }
-                max_h = max_h.max(lb.rect.height);
+                max_h = max_h.max(lb.rect.height + cst.margin[0] + cst.margin[2]);
                 items.push(lb);
             }
 
@@ -628,8 +779,7 @@ fn layout_flex(
             };
 
             let row_cross_h = max_h.max(
-                st.min_height
-                    .resolve(ah)
+                resolve_height_len(&st.min_height, definite_h)
                     .map(|mh| (mh - st.padding[0] - st.padding[2] - st.border_width[0] - st.border_width[2]).max(0.0))
                     .unwrap_or(0.0),
             );
@@ -659,7 +809,7 @@ fn layout_grid(
     cx: f32,
     cy: f32,
     cw: f32,
-    ah: f32,
+    definite_h: Option<f32>,
     cb: SkRect,
     vw: f32,
     vh: f32,
@@ -670,62 +820,145 @@ fn layout_grid(
         .copied()
         .filter(|&cid| matches!(doc.nodes[cid].kind, NodeKind::Element { .. }))
         .collect();
-    let cols = st.grid_cols.len().max(1);
+    let area_cols = st.grid_template_areas.iter().map(|r| r.len()).max().unwrap_or(0);
+    let cols = st.grid_cols.len().max(area_cols).max(1);
+    let mut track_defs = st.grid_cols.clone();
+    while track_defs.len() < cols {
+        track_defs.push(GridTrack::Fr(1.0));
+    }
     let cgap = st.col_gap.max(st.gap);
     let rgap = st.row_gap.max(st.gap);
     let total_gaps = cgap * (cols.saturating_sub(1)) as f32;
-    let fixed_w: f32 = st
-        .grid_cols
-        .iter()
-        .map(|t| match t {
-            GridTrack::Px(v) => *v,
-            GridTrack::Fr(_) => 0.0,
-        })
-        .sum();
-    let total_fr: f32 = st
-        .grid_cols
-        .iter()
-        .map(|t| match t {
-            GridTrack::Fr(f) => *f,
-            GridTrack::Px(_) => 0.0,
-        })
-        .sum();
+
+    // Build named grid-template-areas rectangle lookup: name -> (col_start, col_span, row_start, row_span)
+    let mut area_map: HashMap<&str, (usize, usize, usize, usize)> = HashMap::new();
+    for (r_idx, row) in st.grid_template_areas.iter().enumerate() {
+        for (c_idx, cell) in row.iter().enumerate() {
+            if cell == "." || cell.is_empty() {
+                continue;
+            }
+            area_map
+                .entry(cell.as_str())
+                .and_modify(|(c0, c1, r0, r1)| {
+                    *c0 = (*c0).min(c_idx);
+                    *c1 = (*c1).max(c_idx);
+                    *r0 = (*r0).min(r_idx);
+                    *r1 = (*r1).max(r_idx);
+                })
+                .or_insert((c_idx, c_idx, r_idx, r_idx));
+        }
+    }
+
+    // Placed items: (row_start, row_span, col_start, col_span, cid)
+    let mut placed: Vec<(usize, usize, usize, usize, NodeId)> = Vec::with_capacity(elem_kids.len());
+    let mut abs_kids: Vec<NodeId> = Vec::new();
+    let mut occupied: Vec<Vec<bool>> = vec![vec![false; cols]; st.grid_template_areas.len().max(1)];
+    let mark_occ = |occ: &mut Vec<Vec<bool>>, r0: usize, rspan: usize, c0: usize, cspan: usize, cols: usize| {
+        while occ.len() < r0 + rspan {
+            occ.push(vec![false; cols]);
+        }
+        for r in r0..(r0 + rspan) {
+            for c in c0..(c0 + cspan).min(cols) {
+                occ[r][c] = true;
+            }
+        }
+    };
+
+    // First place explicitly named grid-area items
+    let mut auto_kids: Vec<NodeId> = Vec::new();
+    for &cid in &elem_kids {
+        if matches!(styles[cid].position, Position::Absolute | Position::Fixed) {
+            abs_kids.push(cid);
+            continue;
+        }
+        if let Some(ref area) = styles[cid].grid_area {
+            if let Some(&(c0, c1, r0, r1)) = area_map.get(area.as_str()) {
+                let cspan = (c1 - c0 + 1).clamp(1, cols.saturating_sub(c0).max(1));
+                let rspan = (r1 - r0 + 1).max(1);
+                mark_occ(&mut occupied, r0, rspan, c0, cspan, cols);
+                placed.push((r0, rspan, c0, cspan, cid));
+                continue;
+            }
+        }
+        auto_kids.push(cid);
+    }
+
+    // Auto-place remaining items into the first unoccupied slot
+    let mut auto_r = 0usize;
+    let mut auto_c = 0usize;
+    for cid in auto_kids {
+        let span = styles[cid].grid_col_span.clamp(1, cols);
+        loop {
+            while occupied.len() <= auto_r {
+                occupied.push(vec![false; cols]);
+            }
+            if auto_c + span > cols {
+                auto_r += 1;
+                auto_c = 0;
+                continue;
+            }
+            let fits = (auto_c..(auto_c + span)).all(|c| !occupied[auto_r][c]);
+            if fits {
+                mark_occ(&mut occupied, auto_r, 1, auto_c, span, cols);
+                placed.push((auto_r, 1, auto_c, span, cid));
+                auto_c += span;
+                if auto_c >= cols {
+                    auto_r += 1;
+                    auto_c = 0;
+                }
+                break;
+            }
+            auto_c += 1;
+        }
+    }
+
+    for cid in abs_kids {
+        let lb = layout_node(doc, styles, images, cid, cx, cy, cw, definite_h, cb, vw, vh);
+        out.push(lb);
+    }
+
+    let mut fixed_widths = vec![0.0f32; cols];
+    let mut total_fr = 0.0f32;
+    for (ci, t) in track_defs.iter().enumerate() {
+        match *t {
+            GridTrack::Px(v) => fixed_widths[ci] = v,
+            GridTrack::Percent(p) => fixed_widths[ci] = cw * (p / 100.0),
+            GridTrack::Auto => {
+                let mut auto_w = 0.0f32;
+                for &(_, _, sc, sp, cid) in &placed {
+                    if sc == ci && sp == 1 {
+                        let cst = &styles[cid];
+                        let w = cst.width.resolve(cw).unwrap_or_else(|| {
+                            estimate_intrinsic_width(doc, styles, images, cid, cw)
+                                + cst.padding[1]
+                                + cst.padding[3]
+                                + cst.border_width[1]
+                                + cst.border_width[3]
+                        });
+                        auto_w = auto_w.max(w);
+                    }
+                }
+                fixed_widths[ci] = auto_w.min(cw * 0.65);
+            }
+            GridTrack::Fr(f) => total_fr += f,
+        }
+    }
+    let fixed_w: f32 = fixed_widths.iter().sum();
     let rem = (cw - total_gaps - fixed_w).max(0.0);
-    let col_widths: Vec<f32> = st
-        .grid_cols
+    let col_widths: Vec<f32> = track_defs
         .iter()
-        .map(|t| match t {
-            GridTrack::Px(v) => *v,
+        .enumerate()
+        .map(|(ci, t)| match *t {
+            GridTrack::Px(_) | GridTrack::Percent(_) | GridTrack::Auto => fixed_widths[ci],
             GridTrack::Fr(f) => {
                 if total_fr > 0.0 {
-                    rem * (*f / total_fr)
+                    rem * (f / total_fr)
                 } else {
                     rem / cols as f32
                 }
             }
         })
         .collect();
-
-    let mut cur_y = cy;
-    let mut rows: Vec<Vec<(usize, usize, NodeId)>> = Vec::new();
-    let mut cur_row: Vec<(usize, usize, NodeId)> = Vec::new();
-    let mut col_cursor = 0usize;
-    for &cid in &elem_kids {
-        let span = styles[cid].grid_col_span.clamp(1, cols);
-        if col_cursor + span > cols && !cur_row.is_empty() {
-            rows.push(std::mem::take(&mut cur_row));
-            col_cursor = 0;
-        }
-        cur_row.push((col_cursor, span, cid));
-        col_cursor += span;
-        if col_cursor >= cols {
-            rows.push(std::mem::take(&mut cur_row));
-            col_cursor = 0;
-        }
-    }
-    if !cur_row.is_empty() {
-        rows.push(cur_row);
-    }
 
     let mut col_xs = Vec::with_capacity(cols);
     let mut acc_x = cx;
@@ -734,55 +967,100 @@ fn layout_grid(
         acc_x += w + cgap;
     }
 
-    for row in rows {
-        let mut row_boxes = Vec::with_capacity(row.len());
-        let mut row_h = 0.0f32;
-        for (start_col, span, cid) in row {
-            let x = col_xs.get(start_col).copied().unwrap_or(cx);
-            let mut col_w = 0.0f32;
-            for k in 0..span {
-                col_w += col_widths.get(start_col + k).copied().unwrap_or(cw / cols as f32);
-                if k + 1 < span {
-                    col_w += cgap;
+    let num_rows = placed.iter().map(|&(r0, rspan, _, _, _)| r0 + rspan).max().unwrap_or(0);
+    if num_rows == 0 {
+        return 0.0;
+    }
+
+    // Lay out every placed item at its column width first to measure natural heights
+    let mut laid_out: Vec<(usize, usize, NodeId, LayoutBox)> = Vec::with_capacity(placed.len());
+    let mut row_heights = vec![0.0f32; num_rows];
+    for &(r0, rspan, c0, cspan, cid) in &placed {
+        let x = col_xs.get(c0).copied().unwrap_or(cx);
+        let mut col_w = 0.0f32;
+        for k in 0..cspan {
+            col_w += col_widths.get(c0 + k).copied().unwrap_or(cw / cols as f32);
+            if k + 1 < cspan {
+                col_w += cgap;
+            }
+        }
+        let lb = layout_node(doc, styles, images, cid, x, cy, col_w, definite_h, cb, vw, vh);
+        if rspan == 1 {
+            row_heights[r0] = row_heights[r0].max(lb.rect.height);
+        }
+        laid_out.push((r0, rspan, cid, lb));
+    }
+
+    // Ensure multi-row items fit within their spanned rows
+    for &(r0, rspan, _, ref lb) in &laid_out {
+        if rspan > 1 {
+            let mut spanned_h = 0.0f32;
+            for r in r0..(r0 + rspan).min(num_rows) {
+                spanned_h += row_heights[r];
+                if r + 1 < r0 + rspan {
+                    spanned_h += rgap;
                 }
             }
-            let lb = layout_node(doc, styles, images, cid, x, cur_y, col_w, ah, cb, vw, vh);
-            row_h = row_h.max(lb.rect.height);
-            row_boxes.push((start_col, cid, lb));
+            if lb.rect.height > spanned_h {
+                let last_r = (r0 + rspan - 1).min(num_rows - 1);
+                row_heights[last_r] += lb.rect.height - spanned_h;
+            }
         }
-        // Stretch shorter flex-column grid cells to match the row height so footers align horizontally
-        for (_c_idx, cid, mut lb) in row_boxes {
-            let extra = row_h - lb.rect.height;
-            if extra > 1.0
-                && styles[cid].display == Display::Flex
-                && styles[cid].flex_direction == FlexDirection::Column
-            {
-                let total_grow: f32 = lb
-                    .children
-                    .iter()
-                    .map(|c| styles[c.node_id].flex_grow)
-                    .sum();
-                if total_grow > 0.0 {
-                    let mut dy_acc = 0.0f32;
-                    for child in &mut lb.children {
-                        if dy_acc > 0.5 {
-                            offset_layout_box(child, 0.0, dy_acc);
-                        }
-                        let g = styles[child.node_id].flex_grow;
-                        if g > 0.0 {
-                            let add = extra * (g / total_grow);
-                            child.rect.height += add;
-                            child.content_rect.height += add;
-                            dy_acc += add;
-                        }
+    }
+
+    // Compute exact row Y origins (skipping gap after zero-height empty rows like empty #siteNotice)
+    let mut row_ys = vec![cy; num_rows];
+    let mut cur_y = cy;
+    for r in 0..num_rows {
+        row_ys[r] = cur_y;
+        cur_y += row_heights[r];
+        if row_heights[r] > 0.0 {
+            cur_y += rgap;
+        }
+    }
+
+    for (r0, rspan, cid, mut lb) in laid_out {
+        let target_y = row_ys[r0];
+        let dy = target_y - lb.rect.y;
+        if dy.abs() > 0.5 {
+            offset_layout_box(&mut lb, 0.0, dy);
+        }
+        let mut cell_h = 0.0f32;
+        for r in r0..(r0 + rspan).min(num_rows) {
+            cell_h += row_heights[r];
+            if r + 1 < r0 + rspan && row_heights[r] > 0.0 {
+                cell_h += rgap;
+            }
+        }
+        let extra = cell_h - lb.rect.height;
+        if extra > 1.0
+            && styles[cid].display == Display::Flex
+            && styles[cid].flex_direction == FlexDirection::Column
+        {
+            let total_grow: f32 = lb
+                .children
+                .iter()
+                .map(|c| styles[c.node_id].flex_grow)
+                .sum();
+            if total_grow > 0.0 {
+                let mut dy_acc = 0.0f32;
+                for child in &mut lb.children {
+                    if dy_acc > 0.5 {
+                        offset_layout_box(child, 0.0, dy_acc);
+                    }
+                    let g = styles[child.node_id].flex_grow;
+                    if g > 0.0 {
+                        let add = extra * (g / total_grow);
+                        child.rect.height += add;
+                        child.content_rect.height += add;
+                        dy_acc += add;
                     }
                 }
-                lb.rect.height = row_h;
-                lb.content_rect.height += extra;
             }
-            out.push(lb);
+            lb.rect.height = cell_h;
+            lb.content_rect.height += extra;
         }
-        cur_y += row_h + rgap;
+        out.push(lb);
     }
     (cur_y - cy).max(0.0)
 }

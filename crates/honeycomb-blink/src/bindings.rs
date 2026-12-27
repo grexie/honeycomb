@@ -751,7 +751,32 @@ pub fn install_dom_bindings(
         Ok(JsValue::Object(oid))
     })?;
 
-    iso.define_native_method(document_obj, "addEventListener", |_, _, _| Ok(JsValue::Undefined))?;
+    let d10 = doc.clone();
+    let e10 = events.clone();
+    let c10 = canvases.clone();
+    iso.define_native_method(document_obj, "getElementsByClassName", move |iso, _, args| {
+        let raw = args.first().map(|v| iso.to_string(v)).unwrap_or_default();
+        let sel: String = raw
+            .split_whitespace()
+            .map(|c| format!(".{c}"))
+            .collect();
+        let ids = if sel.is_empty() { Vec::new() } else { d10.borrow().query_selector_all(&sel) };
+        let mut arr = Vec::with_capacity(ids.len());
+        for nid in ids {
+            arr.push(wrap_element(iso, nid, d10.clone(), e10.clone(), c10.clone())?);
+        }
+        let oid = iso.heap.alloc(solid_v8::ObjectKind::Array(arr), None)?;
+        Ok(JsValue::Object(oid))
+    })?;
+
+    let ev_doc = events.clone();
+    iso.define_native_method(document_obj, "addEventListener", move |iso, _, args| {
+        if let (Some(ty), Some(JsValue::Object(cb))) = (args.first(), args.get(1)) {
+            let t = iso.to_string(ty);
+            ev_doc.borrow_mut().listeners.entry((0, t)).or_default().push(*cb);
+        }
+        Ok(JsValue::Undefined)
+    })?;
     iso.define_native_method(document_obj, "removeEventListener", |_, _, _| Ok(JsValue::Undefined))?;
     iso.define_native_method(document_obj, "dispatchEvent", |_, _, _| Ok(JsValue::Bool(true)))?;
     iso.define_native_method(document_obj, "hasFocus", |_, _, _| Ok(JsValue::Bool(true)))?;
@@ -830,7 +855,14 @@ pub fn install_dom_bindings(
     iso.set_global("screen", JsValue::Object(scr));
 
     // Window EventTarget + Web Platform constructors (MessageChannel, AbortController, Observers, Event)
-    iso.define_native_method(global, "addEventListener", |_, _, _| Ok(JsValue::Undefined))?;
+    let ev_win = events.clone();
+    iso.define_native_method(global, "addEventListener", move |iso, _, args| {
+        if let (Some(ty), Some(JsValue::Object(cb))) = (args.first(), args.get(1)) {
+            let t = iso.to_string(ty);
+            ev_win.borrow_mut().listeners.entry((usize::MAX, t)).or_default().push(*cb);
+        }
+        Ok(JsValue::Undefined)
+    })?;
     iso.define_native_method(global, "removeEventListener", |_, _, _| Ok(JsValue::Undefined))?;
     iso.define_native_method(global, "dispatchEvent", |_, _, _| Ok(JsValue::Bool(true)))?;
     iso.define_native_method(global, "cancelAnimationFrame", |iso, _, args| {
@@ -926,6 +958,35 @@ pub fn install_dom_bindings(
         Ok(JsValue::Object(o))
     })?;
     iso.set_global("ResizeObserver", JsValue::Object(ro_ctor));
+
+    let bc_ctor = iso.register_native("BroadcastChannel", |iso, _, args| {
+        let o = iso.alloc_object()?;
+        let name = args.first().map(|v| iso.to_string(v)).unwrap_or_default();
+        iso.heap.set_property(o, "name", JsValue::Str(name));
+        iso.define_native_method(o, "postMessage", |_, _, _| Ok(JsValue::Undefined))?;
+        iso.define_native_method(o, "close", |_, _, _| Ok(JsValue::Undefined))?;
+        iso.define_native_method(o, "addEventListener", |_, _, _| Ok(JsValue::Undefined))?;
+        iso.define_native_method(o, "removeEventListener", |_, _, _| Ok(JsValue::Undefined))?;
+        Ok(JsValue::Object(o))
+    })?;
+    iso.set_global("BroadcastChannel", JsValue::Object(bc_ctor));
+
+    let ws_ctor = iso.register_native("WebSocket", |iso, _, args| {
+        let o = iso.alloc_object()?;
+        let url = args.first().map(|v| iso.to_string(v)).unwrap_or_default();
+        iso.heap.set_property(o, "url", JsValue::Str(url));
+        iso.heap.set_property(o, "readyState", JsValue::Smi(3)); // CLOSED
+        iso.define_native_method(o, "send", |_, _, _| Ok(JsValue::Undefined))?;
+        iso.define_native_method(o, "close", |_, _, _| Ok(JsValue::Undefined))?;
+        iso.define_native_method(o, "addEventListener", |_, _, _| Ok(JsValue::Undefined))?;
+        iso.define_native_method(o, "removeEventListener", |_, _, _| Ok(JsValue::Undefined))?;
+        Ok(JsValue::Object(o))
+    })?;
+    iso.heap.set_property(ws_ctor, "CONNECTING", JsValue::Smi(0));
+    iso.heap.set_property(ws_ctor, "OPEN", JsValue::Smi(1));
+    iso.heap.set_property(ws_ctor, "CLOSING", JsValue::Smi(2));
+    iso.heap.set_property(ws_ctor, "CLOSED", JsValue::Smi(3));
+    iso.set_global("WebSocket", JsValue::Object(ws_ctor));
 
     for obs_name in ["IntersectionObserver", "MutationObserver"] {
         let obs_ctor = iso.register_native(obs_name, |iso, _, _| {
@@ -1322,6 +1383,38 @@ pub fn wrap_element(
         }
     })?;
 
+    let dq3 = doc.clone();
+    let eq3 = events.clone();
+    let cq3 = canvases.clone();
+    iso.define_native_method(oid, "getElementsByClassName", move |iso, _, args| {
+        let raw = args.first().map(|v| iso.to_string(v)).unwrap_or_default();
+        let sel: String = raw
+            .split_whitespace()
+            .map(|c| format!(".{c}"))
+            .collect();
+        let ids = if sel.is_empty() { Vec::new() } else { dq3.borrow().query_selector_all_in(nid, &sel) };
+        let mut arr = Vec::with_capacity(ids.len());
+        for cid in ids {
+            arr.push(wrap_element(iso, cid, dq3.clone(), eq3.clone(), cq3.clone())?);
+        }
+        let arr_id = iso.heap.alloc(solid_v8::ObjectKind::Array(arr), None)?;
+        Ok(JsValue::Object(arr_id))
+    })?;
+
+    let dq4 = doc.clone();
+    let eq4 = events.clone();
+    let cq4 = canvases.clone();
+    iso.define_native_method(oid, "getElementsByTagName", move |iso, _, args| {
+        let tag = args.first().map(|v| iso.to_string(v)).unwrap_or_default();
+        let ids = dq4.borrow().query_selector_all_in(nid, &tag);
+        let mut arr = Vec::with_capacity(ids.len());
+        for cid in ids {
+            arr.push(wrap_element(iso, cid, dq4.clone(), eq4.clone(), cq4.clone())?);
+        }
+        let arr_id = iso.heap.alloc(solid_v8::ObjectKind::Array(arr), None)?;
+        Ok(JsValue::Object(arr_id))
+    })?;
+
     let dr = doc.clone();
     iso.define_native_method(oid, "replaceChild", move |iso, _, args| {
         if let (Some(JsValue::Object(new_o)), Some(JsValue::Object(old_o))) = (args.first(), args.get(1)) {
@@ -1610,11 +1703,44 @@ pub fn dispatch_dom_event(
 
     let ev_obj = iso.alloc_object()?;
     iso.heap.set_property(ev_obj, "type", JsValue::Str(event_type.to_string()));
+    iso.heap.set_property(ev_obj, "bubbles", JsValue::Bool(bubble));
+    iso.heap.set_property(ev_obj, "cancelable", JsValue::Bool(true));
+    iso.heap.set_property(ev_obj, "defaultPrevented", JsValue::Bool(false));
+    iso.heap.set_property(ev_obj, "isTrusted", JsValue::Bool(true));
+    iso.heap.set_property(ev_obj, "eventPhase", JsValue::Smi(3));
+    iso.heap.set_property(ev_obj, "timeStamp", JsValue::Number(0.0));
     let target_val = wrap_element(iso, target, doc.clone(), events.clone(), canvases.clone())?;
-    iso.heap.set_property(ev_obj, "target", target_val);
+    iso.heap.set_property(ev_obj, "target", target_val.clone());
+    iso.heap.set_property(ev_obj, "srcElement", target_val);
+    let stopped = Rc::new(std::cell::Cell::new(false));
+    let st1 = stopped.clone();
+    iso.define_native_method(ev_obj, "stopPropagation", move |_, _, _| {
+        st1.set(true);
+        Ok(JsValue::Undefined)
+    })?;
+    let st2 = stopped.clone();
+    iso.define_native_method(ev_obj, "stopImmediatePropagation", move |_, _, _| {
+        st2.set(true);
+        Ok(JsValue::Undefined)
+    })?;
+    iso.define_native_method(ev_obj, "preventDefault", move |iso, _, _| {
+        iso.heap.set_property(ev_obj, "defaultPrevented", JsValue::Bool(true));
+        Ok(JsValue::Undefined)
+    })?;
+    let mut path_vals = Vec::with_capacity(chain.len());
+    for &nid in &chain {
+        path_vals.push(wrap_element(iso, nid, doc.clone(), events.clone(), canvases.clone())?);
+    }
+    iso.define_native_method(ev_obj, "composedPath", move |iso, _, _| {
+        let a = iso.heap.alloc(solid_v8::ObjectKind::Array(path_vals.clone()), None)?;
+        Ok(JsValue::Object(a))
+    })?;
 
     let on_attr = format!("on{event_type}");
     for nid in chain {
+        if stopped.get() {
+            break;
+        }
         let inline_code = doc
             .borrow()
             .nodes
@@ -1625,6 +1751,7 @@ pub fn dispatch_dom_event(
             let _ = iso.eval(&code, "<inline-handler>");
         }
         let this_el = wrap_element(iso, nid, doc.clone(), events.clone(), canvases.clone())?;
+        iso.heap.set_property(ev_obj, "currentTarget", this_el.clone());
         if let JsValue::Object(el_oid) = this_el {
             if let Some(JsValue::Object(on_fn)) = iso.heap.get_own_property(el_oid, &on_attr) {
                 let _ = iso.call_value(JsValue::Object(on_fn), this_el.clone(), &[JsValue::Object(ev_obj)]);
@@ -1636,10 +1763,31 @@ pub fn dispatch_dom_event(
             .get(&(nid, event_type.to_string()))
             .cloned()
             .unwrap_or_default();
+        let dbg_ev = std::env::var("HONEYCOMB_DEBUG_JS").is_ok();
         for cb in cbs {
-            let _ = iso.call_value(JsValue::Object(cb), this_el.clone(), &[JsValue::Object(ev_obj)]);
+            if let Err(e) = iso.call_value(JsValue::Object(cb), this_el.clone(), &[JsValue::Object(ev_obj)]) {
+                if dbg_ev {
+                    eprintln!("[event {event_type} err] {e}");
+                }
+            }
         }
     }
+    // Also dispatch to window listeners if not stopped
+    if !stopped.get() {
+        let win_cbs = events
+            .borrow()
+            .listeners
+            .get(&(usize::MAX, event_type.to_string()))
+            .cloned()
+            .unwrap_or_default();
+        let win_val = iso.get_global("window");
+        iso.heap.set_property(ev_obj, "currentTarget", win_val.clone());
+        for cb in win_cbs {
+            let _ = iso.call_value(JsValue::Object(cb), win_val.clone(), &[JsValue::Object(ev_obj)]);
+        }
+    }
+    iso.drain_microtasks()?;
+    let _ = iso.run_due_timers(0);
     iso.drain_microtasks()?;
     Ok(())
 }

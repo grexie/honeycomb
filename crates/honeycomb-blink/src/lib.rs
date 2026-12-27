@@ -3,6 +3,7 @@
 pub mod bindings;
 pub mod css;
 pub mod dom;
+pub mod esm;
 pub mod html;
 pub mod layout;
 pub mod paint;
@@ -119,10 +120,25 @@ impl BlinkPage {
             .nodes
             .iter()
             .filter(|n| {
-                n.tag() == Some("link")
-                    && n.attr("rel")
-                        .map(|r| r.eq_ignore_ascii_case("stylesheet"))
-                        .unwrap_or(false)
+                if n.tag() != Some("link") {
+                    return false;
+                }
+                if n.attr("disabled").is_some() {
+                    return false;
+                }
+                let is_ss = n
+                    .attr("rel")
+                    .map(|r| r.split_whitespace().any(|w| w.eq_ignore_ascii_case("stylesheet")))
+                    .unwrap_or(false);
+                if !is_ss {
+                    return false;
+                }
+                if let Some(media) = n.attr("media") {
+                    if !css::eval_media_query(media, self.viewport_w as f32, self.viewport_h as f32) {
+                        return false;
+                    }
+                }
+                true
             })
             .filter_map(|n| n.attr("href").map(|s| s.to_string()))
             .collect()
@@ -180,8 +196,25 @@ impl BlinkPage {
         code: &str,
         name: &str,
     ) -> Result<(), V8Error> {
+        let is_module = nid
+            .and_then(|id| {
+                self.doc
+                    .borrow()
+                    .nodes
+                    .get(id)
+                    .and_then(|n| n.attr("type"))
+                    .map(|t| t.eq_ignore_ascii_case("module"))
+            })
+            .unwrap_or(false)
+            || esm::looks_like_es_module(code);
         self.doc.borrow_mut().current_script = nid;
-        let res = self.isolate.eval(code, name);
+        let res = if is_module {
+            let fetcher = self.events.borrow().fetcher.clone();
+            let mut loaded = std::collections::HashSet::new();
+            esm::eval_es_module(&mut self.isolate, fetcher.as_ref(), &mut loaded, name, code)
+        } else {
+            self.isolate.eval(code, name).map(|_| ())
+        };
         for _ in 0..8 {
             let _ = self.isolate.drain_microtasks();
             let _ = self.isolate.run_due_timers(50);
@@ -189,7 +222,7 @@ impl BlinkPage {
         }
         self.doc.borrow_mut().current_script = None;
         self.doc.borrow_mut().dirty = true;
-        res.map(|_| ())
+        res
     }
 
     pub fn scroll_to_anchor(&mut self, fragment: &str) {
@@ -350,6 +383,32 @@ impl BlinkPage {
         );
         pic.replay(&mut canvas);
         canvas.restore();
+    }
+
+    /// Captures a full-document `SkPicture` snapshot `(picture, bg_color, max_scroll)`
+    /// so the browser compositor can smoothly scroll and present frames even while JS is executing.
+    pub fn snapshot_full_picture(&mut self) -> Option<(honeycomb_skia::SkPicture, SkColor, f32)> {
+        self.ensure_layout();
+        let tree = self.layout_tree.as_ref()?;
+        let doc_ref = self.doc.borrow();
+        let bg = self
+            .styles
+            .get(tree.node_id)
+            .map(|s| s.background_color)
+            .filter(|c| c.a > 0)
+            .unwrap_or(SkColor::WHITE);
+        let canvas_imgs = self.canvases.borrow_mut().snapshot_images();
+        let pic = paint_layout(
+            &doc_ref,
+            &self.styles,
+            &self.images,
+            &canvas_imgs,
+            tree,
+            0.0,
+            1_000_000.0,
+        );
+        let max_scroll = (tree.rect.height - self.viewport_h as f32).max(0.0);
+        Some((pic, bg, max_scroll))
     }
 
     pub fn render_surface(&mut self) -> SkSurface {

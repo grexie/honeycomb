@@ -88,6 +88,55 @@ impl Tab {
     }
 }
 
+/// Snapshot of the last painted document used by the interrupt hook to keep
+/// trackpad scrolling live at 60-120fps even while heavy JS/WebGL scripts execute.
+struct CompositorSnapshot {
+    doc_picture: honeycomb_skia::SkPicture,
+    bg: honeycomb_skia::SkColor,
+    max_scroll: f32,
+    scroll_y: f32,
+    viewport_w: f32,
+    viewport_h: f32,
+    y_off: f32,
+    scale: f32,
+    surface: SkSurface,
+    last_present: std::time::Instant,
+}
+
+impl CompositorSnapshot {
+    fn replay_and_present(&mut self, backend: &dyn SurfaceBackend, window_id: u64) {
+        let mut canvas = self.surface.canvas();
+        canvas.save();
+        if self.scale != 1.0 {
+            canvas.scale(self.scale, self.scale);
+        }
+        canvas.clip_rect(honeycomb_skia::SkRect::from_xywh(
+            0.0,
+            self.y_off,
+            self.viewport_w,
+            self.viewport_h,
+        ));
+        canvas.translate(0.0, self.y_off);
+        canvas.draw_rect(
+            honeycomb_skia::SkRect::from_xywh(0.0, 0.0, self.viewport_w, self.viewport_h),
+            &honeycomb_skia::SkPaint::fill(self.bg),
+        );
+        if self.scroll_y != 0.0 {
+            canvas.translate(0.0, -self.scroll_y);
+        }
+        self.doc_picture.replay(&mut canvas);
+        canvas.restore();
+        let _ = backend.present_rgba(
+            window_id,
+            self.surface.width,
+            self.surface.height,
+            &self.surface.pixels,
+            None,
+        );
+        self.last_present = std::time::Instant::now();
+    }
+}
+
 /// Top-level Honeycomb Browser instance (supports both Headless and Native `solid-ui` Windowed modes).
 pub struct Browser {
     pub surface_backend: Arc<dyn SurfaceBackend>,
@@ -109,6 +158,7 @@ pub struct Browser {
     pending_chrome_events: Rc<RefCell<VecDeque<NativeChromeEvent>>>,
     pending_input_events: Rc<RefCell<VecDeque<InputEvent>>>,
     abort_requested: Rc<Cell<bool>>,
+    compositor_snapshot: Rc<RefCell<Option<CompositorSnapshot>>>,
 }
 
 impl Browser {
@@ -133,34 +183,11 @@ impl Browser {
         } else {
             logical_h
         };
-        let mut tab = Tab::new(logical_w, content_h, config.transport.clone())?;
+        let tab = Tab::new(logical_w, content_h, config.transport.clone())?;
         let pending_chrome_events = Rc::new(RefCell::new(VecDeque::new()));
         let pending_input_events = Rc::new(RefCell::new(VecDeque::new()));
         let abort_requested = Rc::new(Cell::new(false));
-        if !config.headless {
-            let b_ref = backend.clone();
-            let p_chrome = pending_chrome_events.clone();
-            let p_input = pending_input_events.clone();
-            let abort_flag = abort_requested.clone();
-            let wid = window_id;
-            tab.page.set_interrupt_hook(Some(Rc::new(move || {
-                if !b_ref.pump_events() {
-                    abort_flag.set(true);
-                    return false;
-                }
-                while let Ok(Some(cev)) = b_ref.poll_chrome_event(wid) {
-                    p_chrome.borrow_mut().push_back(cev);
-                    abort_flag.set(true);
-                }
-                while let Ok(Some(iev)) = b_ref.poll_input(wid) {
-                    if matches!(iev.kind, InputKind::Close) {
-                        abort_flag.set(true);
-                    }
-                    p_input.borrow_mut().push_back(iev);
-                }
-                !abort_flag.get()
-            })));
-        }
+        let compositor_snapshot = Rc::new(RefCell::new(None));
         let mut browser = Self {
             surface_backend: backend,
             window_id,
@@ -181,7 +208,10 @@ impl Browser {
             pending_chrome_events,
             pending_input_events,
             abort_requested,
+            compositor_snapshot,
         };
+        let hook = browser.make_interrupt_hook();
+        browser.tabs[0].page.set_interrupt_hook(hook);
         if !config.initial_url.is_empty() {
             let _ = browser.goto(&config.initial_url);
         }
@@ -213,7 +243,7 @@ impl Browser {
         let origin = self.active().origin.clone();
         // 1. Fetch external <link rel="stylesheet" href="...">
         let css_hrefs = self.active().page.stylesheet_hrefs();
-        for href in css_hrefs.into_iter().take(12) {
+        for href in css_hrefs.into_iter().take(40) {
             let resolved = resolve_url(base_url, &href);
             let req = HttpRequest {
                 method: "GET".into(),
@@ -233,7 +263,7 @@ impl Browser {
 
         // 2. Fetch external <img src="..."> & CSS mask URLs (SVG, PNG, JPEG, WebP, GIF)
         let img_srcs = self.active().page.image_srcs();
-        for src in img_srcs.into_iter().take(32) {
+        for src in img_srcs.into_iter().take(64) {
             if !self.headless && !self.pump_during_load() {
                 return;
             }
@@ -307,12 +337,8 @@ impl Browser {
         let Some((nid, src)) = next_script else {
             let tab = self.active_mut();
             tab.script_waves_remaining = tab.script_waves_remaining.saturating_sub(1);
-            if tab.script_waves_remaining == 0 {
-                tab.pending_script_base = None;
-                return false;
-            }
-            // No new scripts discovered in this wave -> done!
             tab.pending_script_base = None;
+            *self.compositor_snapshot.borrow_mut() = None;
             return false;
         };
 
@@ -330,10 +356,19 @@ impl Browser {
             if resp.status < 400 {
                 let body = resp.body_text();
                 self.abort_requested.set(false);
+                if !self.headless {
+                    self.refresh_compositor_snapshot();
+                }
                 let res = self
                     .active_mut()
                     .page
                     .exec_external_script(Some(nid), &body, &resolved);
+                if !self.headless {
+                    let synced = self.compositor_snapshot.borrow().as_ref().map(|s| s.scroll_y);
+                    if let Some(sy) = synced {
+                        self.active_mut().page.scroll_y = sy;
+                    }
+                }
                 if debug_js {
                     match res {
                         Ok(()) => eprintln!("[js ok] {src}"),
@@ -342,12 +377,54 @@ impl Browser {
                 }
                 if self.abort_requested.get() {
                     self.active_mut().pending_script_base = None;
+                    *self.compositor_snapshot.borrow_mut() = None;
                     return false;
                 }
             }
         }
         self.needs_redraw = true;
         true
+    }
+
+    fn refresh_compositor_snapshot(&mut self) {
+        let y_off = self.content_y_offset();
+        let scale = self.scale_factor;
+        let vw = self.logical_w as f32;
+        let vh = self.content_height() as f32;
+        let phys_w = self.surface.width;
+        let phys_h = self.surface.height;
+        let scroll_y = self.active().page.scroll_y;
+        let Some((doc_picture, bg, max_scroll)) = self.active_mut().page.snapshot_full_picture()
+        else {
+            return;
+        };
+        let mut slot = self.compositor_snapshot.borrow_mut();
+        let mut scratch = if let Some(prev) = slot.take() {
+            if prev.surface.width == phys_w && prev.surface.height == phys_h {
+                prev.surface
+            } else {
+                SkSurface::new(phys_w, phys_h)
+            }
+        } else {
+            SkSurface::new(phys_w, phys_h)
+        };
+        if self.show_chrome && !self.uses_native_chrome {
+            scratch.pixels.copy_from_slice(&self.surface.pixels);
+        }
+        *slot = Some(CompositorSnapshot {
+            doc_picture,
+            bg,
+            max_scroll,
+            scroll_y,
+            viewport_w: vw,
+            viewport_h: vh,
+            y_off,
+            scale,
+            surface: scratch,
+            last_present: std::time::Instant::now()
+                .checked_sub(Duration::from_millis(16))
+                .unwrap_or_else(std::time::Instant::now),
+        });
     }
 
     /// Pumps macOS/OS window events while loading so the UI never hangs or beachballs.
@@ -485,6 +562,7 @@ impl Browser {
         let p_chrome = self.pending_chrome_events.clone();
         let p_input = self.pending_input_events.clone();
         let abort_flag = self.abort_requested.clone();
+        let snap_ref = self.compositor_snapshot.clone();
         let wid = self.window_id;
         Some(Rc::new(move || {
             if !b_ref.pump_events() {
@@ -495,11 +573,31 @@ impl Browser {
                 p_chrome.borrow_mut().push_back(cev);
                 abort_flag.set(true);
             }
+            let mut wheel_dy = 0.0f32;
+            let mut last_wheel: Option<InputEvent> = None;
             while let Ok(Some(iev)) = b_ref.poll_input(wid) {
                 if matches!(iev.kind, InputKind::Close) {
                     abort_flag.set(true);
                 }
-                p_input.borrow_mut().push_back(iev);
+                if matches!(iev.kind, InputKind::Wheel) {
+                    wheel_dy += iev.delta_y;
+                    last_wheel = Some(iev);
+                } else {
+                    p_input.borrow_mut().push_back(iev);
+                }
+            }
+            if let Some(mut ev) = last_wheel {
+                if let Ok(mut guard) = snap_ref.try_borrow_mut() {
+                    if let Some(ref mut snap) = *guard {
+                        snap.scroll_y = (snap.scroll_y + wheel_dy).clamp(0.0, snap.max_scroll);
+                        if snap.last_present.elapsed() >= Duration::from_millis(8) {
+                            snap.replay_and_present(&*b_ref, wid);
+                        }
+                    } else {
+                        ev.delta_y = wheel_dy;
+                        p_input.borrow_mut().push_back(ev);
+                    }
+                }
             }
             !abort_flag.get()
         }))
@@ -740,7 +838,7 @@ impl Browser {
                 }
             }
             InputKind::Wheel => {
-                self.active_mut().page.scroll_by(ev.delta_y * 24.0);
+                self.active_mut().page.scroll_by(ev.delta_y);
                 self.needs_redraw = true;
             }
             InputKind::KeyDown => {
@@ -795,6 +893,7 @@ impl Browser {
     pub fn run_event_loop(&mut self) -> Result<(), String> {
         let start = std::time::Instant::now();
         while self.running && self.surface_backend.pump_events() {
+            let frame_start = std::time::Instant::now();
             // Drain chrome events (queued during load or newly arrived)
             while let Ok(Some(cev)) = self.surface_backend.poll_chrome_event(self.window_id) {
                 self.pending_chrome_events.borrow_mut().push_back(cev);
@@ -856,9 +955,12 @@ impl Browser {
                 self.needs_redraw = false;
                 let _ = self.render_and_present();
             }
-            // Don't sleep while progressive scripts are still loading; sleep 16ms when idle
+            // Don't sleep while progressive scripts are still loading; pace smoothly up to 120Hz otherwise
             if self.active().pending_script_base.is_none() {
-                std::thread::sleep(Duration::from_millis(16));
+                let budget = Duration::from_millis(8);
+                if let Some(rem) = budget.checked_sub(frame_start.elapsed()) {
+                    std::thread::sleep(rem);
+                }
             }
         }
         let _ = self.surface_backend.destroy_surface(self.window_id);

@@ -12,6 +12,7 @@ pub struct RegexMatch {
     pub end_char: usize,
     pub full: String,
     pub groups: Vec<Option<String>>,
+    pub named_groups: Vec<(String, Option<String>)>,
 }
 
 #[derive(Debug, Clone)]
@@ -49,6 +50,7 @@ enum Node {
 pub struct CompiledRegex {
     root: Node,
     group_count: usize,
+    named_groups: Vec<(String, usize)>,
     pub ignore_case: bool,
     pub multiline: bool,
     pub dot_all: bool,
@@ -62,11 +64,13 @@ impl CompiledRegex {
             chars: &chars,
             pos: 0,
             group_count: 0,
+            named_groups: Vec::new(),
         };
         let root = parser.parse_alt();
         Self {
             root,
             group_count: parser.group_count,
+            named_groups: parser.named_groups,
             ignore_case: flags.contains('i'),
             multiline: flags.contains('m'),
             dot_all: flags.contains('s'),
@@ -99,9 +103,17 @@ impl CompiledRegex {
                 let start_byte = byte_offsets[s];
                 let end_byte = byte_offsets[end];
                 let full = input[start_byte..end_byte].to_string();
-                let groups = final_caps
+                let groups: Vec<Option<String>> = final_caps
                     .into_iter()
                     .map(|g| g.map(|(a, b)| input[byte_offsets[a]..byte_offsets[b]].to_string()))
+                    .collect();
+                let named_groups = self
+                    .named_groups
+                    .iter()
+                    .map(|(name, idx)| {
+                        let val = groups.get(idx.saturating_sub(1)).cloned().flatten();
+                        (name.clone(), val)
+                    })
                     .collect();
                 return Some(RegexMatch {
                     start_byte,
@@ -110,6 +122,7 @@ impl CompiledRegex {
                     end_char: end,
                     full,
                     groups,
+                    named_groups,
                 });
             }
         }
@@ -143,6 +156,7 @@ struct Parser<'a> {
     chars: &'a [char],
     pos: usize,
     group_count: usize,
+    named_groups: Vec<(String, usize)>,
 }
 
 impl<'a> Parser<'a> {
@@ -230,6 +244,41 @@ impl<'a> Parser<'a> {
                             Node::Lookahead {
                                 positive: false,
                                 body: Box::new(body),
+                            }
+                        }
+                        Some('<') => {
+                            self.pos += 1;
+                            if self.peek() == Some('=') || self.peek() == Some('!') {
+                                // Lookbehind (?<=...) / (?<!...) — consume body without capturing
+                                self.pos += 1;
+                                let _body = self.parse_alt();
+                                if self.peek() == Some(')') {
+                                    self.pos += 1;
+                                }
+                                Node::Seq(Vec::new())
+                            } else {
+                                // ES2018 Named capture group (?<name>...)
+                                let mut name = String::new();
+                                while let Some(ch) = self.peek() {
+                                    self.pos += 1;
+                                    if ch == '>' {
+                                        break;
+                                    }
+                                    name.push(ch);
+                                }
+                                self.group_count += 1;
+                                let idx = self.group_count;
+                                if !name.is_empty() {
+                                    self.named_groups.push((name, idx));
+                                }
+                                let body = self.parse_alt();
+                                if self.peek() == Some(')') {
+                                    self.pos += 1;
+                                }
+                                Node::Group {
+                                    idx: Some(idx),
+                                    body: Box::new(body),
+                                }
                             }
                         }
                         _ => {

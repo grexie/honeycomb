@@ -1,9 +1,24 @@
 //! V8 Ignition-style Register + Accumulator Bytecode ISA and AST-to-Bytecode Compiler.
 
 use crate::ast::*;
+use crate::bigint::JsBigInt;
 use crate::value::V8Error;
 use std::collections::HashMap;
 use std::rc::Rc;
+
+/// Sentinel register index addressing the current frame's `this` value without copying.
+pub const REG_THIS: u16 = u16::MAX;
+
+#[derive(Debug, Clone, Copy)]
+pub enum MathUnaryOp {
+    Abs,
+    Sqrt,
+    Floor,
+    Ceil,
+    Round,
+    Sin,
+    Cos,
+}
 
 /// Ignition register + accumulator bytecode instruction.
 #[derive(Debug, Clone, Copy)]
@@ -14,11 +29,12 @@ pub enum Op {
     LdaFalse,
     LdaSmi(i32),
     LdaConst(u16),
+    LdaBigInt(u16),
     LdaThis,
     Star(u16),
     Ldar(u16),
 
-    LdaGlobal(u16),
+    LdaGlobal { name: u16, ic_slot: u16 },
     StaGlobal(u16),
     DefGlobal(u16),
     LdaUpvalue(u16),
@@ -54,6 +70,7 @@ pub enum Op {
     LogicalNot,
     BitNot,
     Typeof,
+    MathUnary(MathUnaryOp),
 
     // Control flow
     Jump(u32),
@@ -127,11 +144,12 @@ pub struct UpvalueDesc {
 #[derive(Debug, Clone)]
 pub enum ConstVal {
     Number(f64),
+    BigInt(JsBigInt),
     Str(String),
     Function(Rc<BytecodeChunk>),
 }
 
-/// Monomorphic Inline Cache entry for own or prototype-chain property lookups.
+/// Monomorphic / 2-way Polymorphic Inline Cache entry for own or prototype-chain property lookups.
 #[derive(Debug, Clone, Copy)]
 pub enum IcEntry {
     Empty,
@@ -139,12 +157,32 @@ pub enum IcEntry {
         map: crate::value::MapId,
         slot: usize,
     },
+    Own2 {
+        map1: crate::value::MapId,
+        slot1: usize,
+        map2: crate::value::MapId,
+        slot2: usize,
+    },
     Proto {
         recv_map: crate::value::MapId,
         recv_proto: Option<crate::value::ObjId>,
         holder: crate::value::ObjId,
         holder_map: crate::value::MapId,
         slot: usize,
+    },
+    Proto2 {
+        recv_map1: crate::value::MapId,
+        recv_proto1: Option<crate::value::ObjId>,
+        recv_map2: crate::value::MapId,
+        recv_proto2: Option<crate::value::ObjId>,
+        holder: crate::value::ObjId,
+        holder_map: crate::value::MapId,
+        slot: usize,
+    },
+    Missing {
+        recv_map: crate::value::MapId,
+        recv_proto: Option<crate::value::ObjId>,
+        proto_map: crate::value::MapId,
     },
 }
 
@@ -166,6 +204,12 @@ pub struct BytecodeChunk {
     pub arguments_reg: Option<u16>,
     /// Persistent V8 Monomorphic Inline Cache slots (own & prototype-holder) shared across calls.
     pub feedback: Vec<std::cell::Cell<IcEntry>>,
+    /// Invocation counter for hot-function tier-up to the native ARM64 JIT.
+    pub call_count: std::cell::Cell<u32>,
+    /// JIT compilation state: 0 = uncompiled, 1 = compiled (`jit_fn` valid), 2 = ineligible.
+    pub jit_state: std::cell::Cell<u8>,
+    /// Executable native code entry point (`JitFnPtr` as `usize`) when `jit_state == 1`.
+    pub jit_fn: std::cell::Cell<usize>,
 }
 
 pub fn compile_program(program: &Program, filename: &str) -> Result<Rc<BytecodeChunk>, V8Error> {
@@ -306,6 +350,9 @@ impl<'p> Compiler<'p> {
             self_reg: self.self_reg,
             arguments_reg: self.arguments_reg,
             feedback: (0..fb_len).map(|_| std::cell::Cell::new(IcEntry::Empty)).collect(),
+            call_count: std::cell::Cell::new(0),
+            jit_state: std::cell::Cell::new(0),
+            jit_fn: std::cell::Cell::new(0),
         }
     }
 
@@ -409,7 +456,11 @@ impl<'p> Compiler<'p> {
             if let Some(r) = self.arguments_reg {
                 return Some(r);
             }
-            let r = self.alloc_reg();
+            // Pick a fresh register strictly above every previously allocated register so
+            // earlier temp recycling can never have overwritten the `arguments` slot!
+            let r = self.max_reg.max(self.next_reg);
+            self.max_reg = r + 1;
+            self.next_reg = r + 1;
             self.arguments_reg = Some(r);
             return Some(r);
         }
@@ -428,6 +479,47 @@ impl<'p> Compiler<'p> {
         Some(idx)
     }
 
+    fn add_bigint_const(&mut self, bi: JsBigInt) -> u16 {
+        let idx = self.constants.len() as u16;
+        self.constants.push(ConstVal::BigInt(bi));
+        idx
+    }
+
+    fn reset_temp_reg(&mut self, saved: u16) {
+        let min_safe = self.arguments_reg.map(|r| r + 1).unwrap_or(0);
+        self.next_reg = saved.max(min_safe);
+    }
+
+    fn expr_local_or_this(&mut self, expr: &Expr) -> Option<u16> {
+        match expr {
+            Expr::This => Some(REG_THIS),
+            Expr::Ident(name) => self.resolve_local(name),
+            _ => None,
+        }
+    }
+
+    fn is_pure_for_reg(expr: &Expr) -> bool {
+        match expr {
+            Expr::Undefined
+            | Expr::Null
+            | Expr::Bool(_)
+            | Expr::Number(_)
+            | Expr::BigInt(_)
+            | Expr::String(_)
+            | Expr::This
+            | Expr::Ident(_) => true,
+            Expr::Unary { expr, .. } => Self::is_pure_for_reg(expr),
+            Expr::Binary { left, right, .. } => {
+                Self::is_pure_for_reg(left) && Self::is_pure_for_reg(right)
+            }
+            Expr::Member { object, optional: false, .. } => Self::is_pure_for_reg(object),
+            Expr::Index { object, index, optional: false } => {
+                Self::is_pure_for_reg(object) && Self::is_pure_for_reg(index)
+            }
+            _ => false,
+        }
+    }
+
     fn emit_load_var(&mut self, name: &str) {
         if let Some(r) = self.resolve_local(name) {
             self.emit(Op::Ldar(r));
@@ -435,7 +527,8 @@ impl<'p> Compiler<'p> {
             self.emit(Op::LdaUpvalue(u));
         } else {
             let c = self.add_str_const(name);
-            self.emit(Op::LdaGlobal(c));
+            let ic = self.alloc_ic();
+            self.emit(Op::LdaGlobal { name: c, ic_slot: ic });
         }
     }
 
@@ -697,11 +790,30 @@ impl<'p> Compiler<'p> {
             Pattern::Object(pairs) => {
                 let obj_reg = self.alloc_reg();
                 self.emit(Op::Star(obj_reg));
+                let mut extracted: Vec<String> = Vec::new();
                 for (key, sub) in pairs {
                     if matches!(sub, Pattern::Rest(_)) {
+                        let rest_obj = self.alloc_reg();
+                        self.emit(Op::CreateEmptyObject);
+                        self.emit(Op::Star(rest_obj));
                         self.emit(Op::Ldar(obj_reg));
+                        self.emit(Op::ObjectSpread(rest_obj));
+                        if !extracted.is_empty() {
+                            let kreg = self.alloc_reg();
+                            for ek in &extracted {
+                                let kc = self.add_str_const(ek);
+                                self.emit(Op::LdaConst(kc));
+                                self.emit(Op::Star(kreg));
+                                self.emit(Op::DeleteProp {
+                                    obj: rest_obj,
+                                    key: kreg,
+                                });
+                            }
+                        }
+                        self.emit(Op::Ldar(rest_obj));
                         self.compile_pattern_bind(sub, is_var)?;
                     } else {
+                        extracted.push(key.clone());
                         let name_c = self.add_str_const(key);
                         let ic = self.alloc_ic();
                         self.emit(Op::GetNamedProp {
@@ -1373,6 +1485,12 @@ impl<'p> Compiler<'p> {
                 }
                 Ok(())
             }
+            Expr::BigInt(raw) => {
+                let bi = JsBigInt::parse(raw).unwrap_or_else(JsBigInt::zero);
+                let c = self.add_bigint_const(bi);
+                self.emit(Op::LdaBigInt(c));
+                Ok(())
+            }
             Expr::String(s) => {
                 let c = self.add_str_const(s);
                 self.emit(Op::LdaConst(c));
@@ -1684,9 +1802,22 @@ impl<'p> Compiler<'p> {
                 }
             }
             Expr::Binary { op, left, right } => {
-                let lhs_reg = self.alloc_reg();
-                self.compile_expr(left)?;
-                self.emit(Op::Star(lhs_reg));
+                let saved = self.next_reg;
+                let lhs_reg = if let Some(r) = self.expr_local_or_this(left) {
+                    if r != REG_THIS && Self::is_pure_for_reg(right) {
+                        r
+                    } else {
+                        let tmp = self.alloc_reg();
+                        self.compile_expr(left)?;
+                        self.emit(Op::Star(tmp));
+                        tmp
+                    }
+                } else {
+                    let tmp = self.alloc_reg();
+                    self.compile_expr(left)?;
+                    self.emit(Op::Star(tmp));
+                    tmp
+                };
                 self.compile_expr(right)?;
                 let inst = match op {
                     BinOp::Add => Op::Add(lhs_reg),
@@ -1713,6 +1844,7 @@ impl<'p> Compiler<'p> {
                     BinOp::Instanceof => Op::Instanceof(lhs_reg),
                 };
                 self.emit(inst);
+                self.reset_temp_reg(saved);
                 Ok(())
             }
             Expr::Logical { op, left, right } => {
@@ -1749,11 +1881,16 @@ impl<'p> Compiler<'p> {
                 property,
                 optional,
             } => {
-                self.compile_expr(object)?;
-                if *optional {
-                    let j_null = self.emit(Op::JumpIfNullish(0));
-                    let obj_reg = self.alloc_reg();
-                    self.emit(Op::Star(obj_reg));
+                if !*optional {
+                    let saved = self.next_reg;
+                    let obj_reg = if let Some(r) = self.expr_local_or_this(object) {
+                        r
+                    } else {
+                        self.compile_expr(object)?;
+                        let tmp = self.alloc_reg();
+                        self.emit(Op::Star(tmp));
+                        tmp
+                    };
                     let nc = self.add_str_const(property);
                     let ic = self.alloc_ic();
                     self.emit(Op::GetNamedProp {
@@ -1761,23 +1898,28 @@ impl<'p> Compiler<'p> {
                         name: nc,
                         ic_slot: ic,
                     });
-                    let j_end = self.emit(Op::Jump(0));
-                    let null_pc = self.code.len() as u32;
-                    self.patch_jump(j_null, null_pc);
-                    self.emit(Op::LdaUndefined);
-                    let end_pc = self.code.len() as u32;
-                    self.patch_jump(j_end, end_pc);
-                } else {
-                    let obj_reg = self.alloc_reg();
-                    self.emit(Op::Star(obj_reg));
-                    let nc = self.add_str_const(property);
-                    let ic = self.alloc_ic();
-                    self.emit(Op::GetNamedProp {
-                        obj: obj_reg,
-                        name: nc,
-                        ic_slot: ic,
-                    });
+                    self.reset_temp_reg(saved);
+                    return Ok(());
                 }
+                self.compile_expr(object)?;
+                let j_null = self.emit(Op::JumpIfNullish(0));
+                let saved = self.next_reg;
+                let obj_reg = self.alloc_reg();
+                self.emit(Op::Star(obj_reg));
+                let nc = self.add_str_const(property);
+                let ic = self.alloc_ic();
+                self.emit(Op::GetNamedProp {
+                    obj: obj_reg,
+                    name: nc,
+                    ic_slot: ic,
+                });
+                self.reset_temp_reg(saved);
+                let j_end = self.emit(Op::Jump(0));
+                let null_pc = self.code.len() as u32;
+                self.patch_jump(j_null, null_pc);
+                self.emit(Op::LdaUndefined);
+                let end_pc = self.code.len() as u32;
+                self.patch_jump(j_end, end_pc);
                 Ok(())
             }
             Expr::Index {
@@ -1785,35 +1927,64 @@ impl<'p> Compiler<'p> {
                 index,
                 optional,
             } => {
-                self.compile_expr(object)?;
-                if *optional {
-                    let j_null = self.emit(Op::JumpIfNullish(0));
-                    let obj_reg = self.alloc_reg();
-                    self.emit(Op::Star(obj_reg));
-                    let key_reg = self.alloc_reg();
-                    self.compile_expr(index)?;
-                    self.emit(Op::Star(key_reg));
+                if !*optional {
+                    let saved = self.next_reg;
+                    let obj_reg = if let Some(r) = self.expr_local_or_this(object) {
+                        if Self::is_pure_for_reg(index) {
+                            r
+                        } else {
+                            self.compile_expr(object)?;
+                            let tmp = self.alloc_reg();
+                            self.emit(Op::Star(tmp));
+                            tmp
+                        }
+                    } else {
+                        self.compile_expr(object)?;
+                        let tmp = self.alloc_reg();
+                        self.emit(Op::Star(tmp));
+                        tmp
+                    };
+                    let key_reg = if let Some(kr) = self.expr_local_or_this(index) {
+                        if kr != REG_THIS {
+                            kr
+                        } else {
+                            let tmp = self.alloc_reg();
+                            self.compile_expr(index)?;
+                            self.emit(Op::Star(tmp));
+                            tmp
+                        }
+                    } else {
+                        let tmp = self.alloc_reg();
+                        self.compile_expr(index)?;
+                        self.emit(Op::Star(tmp));
+                        tmp
+                    };
                     self.emit(Op::GetKeyedProp {
                         obj: obj_reg,
                         key: key_reg,
                     });
-                    let j_end = self.emit(Op::Jump(0));
-                    let null_pc = self.code.len() as u32;
-                    self.patch_jump(j_null, null_pc);
-                    self.emit(Op::LdaUndefined);
-                    let end_pc = self.code.len() as u32;
-                    self.patch_jump(j_end, end_pc);
-                } else {
-                    let obj_reg = self.alloc_reg();
-                    self.emit(Op::Star(obj_reg));
-                    let key_reg = self.alloc_reg();
-                    self.compile_expr(index)?;
-                    self.emit(Op::Star(key_reg));
-                    self.emit(Op::GetKeyedProp {
-                        obj: obj_reg,
-                        key: key_reg,
-                    });
+                    self.reset_temp_reg(saved);
+                    return Ok(());
                 }
+                self.compile_expr(object)?;
+                let j_null = self.emit(Op::JumpIfNullish(0));
+                let saved = self.next_reg;
+                let obj_reg = self.alloc_reg();
+                self.emit(Op::Star(obj_reg));
+                let key_reg = self.alloc_reg();
+                self.compile_expr(index)?;
+                self.emit(Op::Star(key_reg));
+                self.emit(Op::GetKeyedProp {
+                    obj: obj_reg,
+                    key: key_reg,
+                });
+                self.reset_temp_reg(saved);
+                let j_end = self.emit(Op::Jump(0));
+                let null_pc = self.code.len() as u32;
+                self.patch_jump(j_null, null_pc);
+                self.emit(Op::LdaUndefined);
+                let end_pc = self.code.len() as u32;
+                self.patch_jump(j_end, end_pc);
                 Ok(())
             }
             Expr::Call {
@@ -1821,6 +1992,40 @@ impl<'p> Compiler<'p> {
                 args,
                 optional,
             } => {
+                // Direct 1-instruction Math.* unary fast path (turns 17M Math.abs calls into single f64::abs!)
+                if !optional && args.len() == 1 {
+                    if let (
+                        Expr::Member {
+                            object,
+                            property,
+                            optional: false,
+                        },
+                        CallArg::Expr(arg_expr),
+                    ) = (callee.as_ref(), &args[0])
+                    {
+                        if matches!(object.as_ref(), Expr::Ident(m) if m == "Math")
+                            && self.resolve_local("Math").is_none()
+                            && self.resolve_upvalue("Math").is_none()
+                        {
+                            let mop = match property.as_str() {
+                                "abs" => Some(MathUnaryOp::Abs),
+                                "sqrt" => Some(MathUnaryOp::Sqrt),
+                                "floor" => Some(MathUnaryOp::Floor),
+                                "ceil" => Some(MathUnaryOp::Ceil),
+                                "round" => Some(MathUnaryOp::Round),
+                                "sin" => Some(MathUnaryOp::Sin),
+                                "cos" => Some(MathUnaryOp::Cos),
+                                _ => None,
+                            };
+                            if let Some(op) = mop {
+                                self.compile_expr(arg_expr)?;
+                                self.emit(Op::MathUnary(op));
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+                let saved_call = self.next_reg;
                 // Fast zero-allocation direct IIFE call (e.g. Three.js `tJ` & `HDRLoader` pixel loops!)
                 if !optional && !args.iter().any(|a| matches!(a, CallArg::Spread(_))) {
                     if let Expr::Function {
@@ -1846,16 +2051,16 @@ impl<'p> Compiler<'p> {
                             first_arg,
                             arg_count,
                         });
+                        self.reset_temp_reg(saved_call);
                         return Ok(());
                     }
                 }
-                let recv_reg = self.alloc_reg();
+                let mut recv_reg = self.alloc_reg();
                 let callee_reg = self.alloc_reg();
                 let mut method_name: Option<u16> = None;
                 match callee.as_ref() {
                     Expr::Super => {
-                        self.emit(Op::LdaThis);
-                        self.emit(Op::Star(recv_reg));
+                        recv_reg = REG_THIS;
                         self.emit_load_var("__hc_super");
                         self.emit(Op::Star(callee_reg));
                     }
@@ -1865,8 +2070,7 @@ impl<'p> Compiler<'p> {
                         optional: mem_opt,
                     } if matches!(object.as_ref(), Expr::Super) => {
                         let _ = mem_opt;
-                        self.emit(Op::LdaThis);
-                        self.emit(Op::Star(recv_reg));
+                        recv_reg = REG_THIS;
                         self.emit_load_var("__hc_super");
                         let sreg = self.alloc_reg();
                         self.emit(Op::Star(sreg));
@@ -1894,8 +2098,8 @@ impl<'p> Compiler<'p> {
                         property,
                         optional: mem_opt,
                     } => {
-                        self.compile_expr(object)?;
                         if *mem_opt {
+                            self.compile_expr(object)?;
                             let j_null = self.emit(Op::JumpIfNullish(0));
                             self.emit(Op::Star(recv_reg));
                             let nc = self.add_str_const(property);
@@ -1913,9 +2117,23 @@ impl<'p> Compiler<'p> {
                             self.emit(Op::LdaUndefined);
                             let end_pc = self.code.len() as u32;
                             self.patch_jump(j_end, end_pc);
+                            self.reset_temp_reg(saved_call);
                             return Ok(());
                         }
-                        self.emit(Op::Star(recv_reg));
+                        if let Some(r) = self.expr_local_or_this(object) {
+                            if args.iter().all(|a| match a {
+                                CallArg::Expr(e) => Self::is_pure_for_reg(e),
+                                CallArg::Spread(_) => false,
+                            }) {
+                                recv_reg = r;
+                            } else {
+                                self.compile_expr(object)?;
+                                self.emit(Op::Star(recv_reg));
+                            }
+                        } else {
+                            self.compile_expr(object)?;
+                            self.emit(Op::Star(recv_reg));
+                        }
                         let nc = self.add_str_const(property);
                         method_name = Some(nc);
                         let ic = self.alloc_ic();
@@ -1958,6 +2176,7 @@ impl<'p> Compiler<'p> {
                 } else {
                     self.emit_call_args(callee_reg, recv_reg, args, method_name)?;
                 }
+                self.reset_temp_reg(saved_call);
                 Ok(())
             }
             Expr::New { callee, args } => {
@@ -2097,9 +2316,22 @@ impl<'p> Compiler<'p> {
             Expr::Member {
                 object, property, ..
             } => {
-                let obj_reg = self.alloc_reg();
-                self.compile_expr(object)?;
-                self.emit(Op::Star(obj_reg));
+                let saved = self.next_reg;
+                let obj_reg = if let Some(r) = self.expr_local_or_this(object) {
+                    if Self::is_pure_for_reg(value) {
+                        r
+                    } else {
+                        let tmp = self.alloc_reg();
+                        self.compile_expr(object)?;
+                        self.emit(Op::Star(tmp));
+                        tmp
+                    }
+                } else {
+                    let tmp = self.alloc_reg();
+                    self.compile_expr(object)?;
+                    self.emit(Op::Star(tmp));
+                    tmp
+                };
                 let nc = self.add_str_const(property);
                 if op == AssignOp::Assign {
                     self.compile_expr(value)?;
@@ -2120,6 +2352,7 @@ impl<'p> Compiler<'p> {
                     name: nc,
                     ic_slot: ic2,
                 });
+                self.reset_temp_reg(saved);
                 Ok(())
             }
             Expr::Index { object, index, .. } => {

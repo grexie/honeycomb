@@ -1,7 +1,8 @@
 //! V8 Ignition Bytecode Virtual Machine, Inline Cache (`FeedbackVector`), Microtasks & Isolate.
 
+use crate::bigint::JsBigInt;
 use crate::builtins::{dispatch_builtin_method, register_builtins};
-use crate::bytecode::{compile_program, BytecodeChunk, ConstVal, IcEntry, Op};
+use crate::bytecode::{compile_program, BytecodeChunk, ConstVal, IcEntry, MathUnaryOp, Op, REG_THIS};
 use crate::heap::{Heap, HeapStats, JsClosure, ObjectKind, PromiseState, UpvalueCell};
 use crate::parser::parse_program;
 use crate::value::{JsValue, ObjId, V8Error};
@@ -10,7 +11,7 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 
 /// Native host callback signature (used by standard builtins & Blink DOM bindings).
-pub type NativeFn = Box<dyn Fn(&mut Isolate, JsValue, &[JsValue]) -> Result<JsValue, V8Error>>;
+pub type NativeFn = Rc<dyn Fn(&mut Isolate, JsValue, &[JsValue]) -> Result<JsValue, V8Error>>;
 
 /// Dynamic property interceptor for embedder HostData objects (e.g., DOM Element.innerHTML / style).
 pub type HostPropGetter = Box<dyn Fn(&mut Isolate, u32, u64, &str) -> Option<JsValue>>;
@@ -129,20 +130,46 @@ struct CallFrame {
     chunk: Rc<BytecodeChunk>,
     regs: RegStore,
     this_val: JsValue,
-    upvalues: Vec<UpvalueCell>,
+    upvalues: Rc<[UpvalueCell]>,
     try_stack: Vec<(u32, u16)>,
     pc: usize,
 }
 
 impl CallFrame {
+    #[inline(always)]
+    fn reg_oid(&self, r: u16) -> Option<ObjId> {
+        if r == REG_THIS {
+            match self.this_val {
+                JsValue::Object(oid) => Some(oid),
+                _ => None,
+            }
+        } else {
+            self.regs.get_oid(r)
+        }
+    }
+
+    #[inline(always)]
+    fn reg_val(&self, r: u16) -> JsValue {
+        if r == REG_THIS {
+            self.this_val.clone()
+        } else {
+            self.regs.get(r)
+        }
+    }
+
     fn code_hint(&self, pc: usize) -> String {
-        let start = pc.saturating_sub(6);
+        let start = pc.saturating_sub(16);
         let mut hints = Vec::new();
         for op in &self.chunk.code[start..pc.min(self.chunk.code.len())] {
             match *op {
-                Op::LdaGlobal(c) | Op::GetNamedProp { name: c, .. } => {
+                Op::LdaGlobal { name: c, .. }
+                | Op::GetNamedProp { name: c, .. }
+                | Op::SetNamedProp { name: c, .. }
+                | Op::LdaConst(c) => {
                     if let Some(ConstVal::Str(s)) = self.chunk.constants.get(c as usize) {
-                        hints.push(s.clone());
+                        if s.len() <= 32 {
+                            hints.push(s.clone());
+                        }
                     }
                 }
                 _ => {}
@@ -166,8 +193,12 @@ pub struct Isolate {
     next_timer_id: u32,
     instructions_executed: u64,
     fuel_remaining: u64,
+    next_check: u64,
     call_depth: usize,
     rng_state: u64,
+    last_thrown: Option<JsValue>,
+    jit_error: Option<V8Error>,
+    jit_deopt_acc: Option<JsValue>,
     reg_pool: Vec<Vec<JsValue>>,
     debug_js: u8,
     interrupt_hook: Option<Rc<dyn Fn() -> bool>>,
@@ -196,8 +227,12 @@ impl Isolate {
             next_timer_id: 1,
             instructions_executed: 0,
             fuel_remaining: fuel,
+            next_check: fuel.min(0x2_0000),
             call_depth: 0,
             rng_state: 0x9E37_79B9_7F4A_7C15,
+            last_thrown: None,
+            jit_error: None,
+            jit_deopt_acc: None,
             reg_pool: Vec::with_capacity(64),
             debug_js,
             interrupt_hook: None,
@@ -249,7 +284,7 @@ impl Isolate {
         F: Fn(&mut Isolate, JsValue, &[JsValue]) -> Result<JsValue, V8Error> + 'static,
     {
         let id = self.natives.len() as u32;
-        self.natives.push(Box::new(func));
+        self.natives.push(Rc::new(func));
         self.heap.alloc(
             ObjectKind::NativeFunction {
                 name: name.to_string(),
@@ -275,6 +310,7 @@ impl Isolate {
 
     pub fn refill_fuel(&mut self, amount: u64) {
         self.fuel_remaining = amount;
+        self.next_check = self.instructions_executed.saturating_add(amount.min(0x2_0000));
     }
 
     pub fn instructions_executed(&self) -> u64 {
@@ -496,7 +532,7 @@ impl Isolate {
     pub fn eval(&mut self, source: &str, filename: &str) -> Result<JsValue, V8Error> {
         let program = parse_program(source)?;
         let chunk = compile_program(&program, filename)?;
-        let res = self.exec_chunk(chunk, JsValue::Object(self.global), &[], Vec::new(), None)?;
+        let res = self.exec_chunk(chunk, JsValue::Object(self.global), &[], Rc::from([]), None)?;
         self.drain_microtasks()?;
         Ok(res)
     }
@@ -519,6 +555,7 @@ impl Isolate {
                     }
                 }
                 Some(ObjectKind::RegExp { pattern, flags }) => format!("/{pattern}/{flags}"),
+                Some(ObjectKind::BigInt(bi)) => bi.to_string_radix(10),
                 _ => "[object Object]".to_string(),
             },
             _ => val.to_string_primitive(),
@@ -849,7 +886,7 @@ impl Isolate {
             Js {
                 chunk: Rc<BytecodeChunk>,
                 bound_this: Option<JsValue>,
-                upvalues: Vec<UpvalueCell>,
+                upvalues: Rc<[UpvalueCell]>,
             },
             Native(u32),
             Bound {
@@ -862,11 +899,7 @@ impl Isolate {
             Some(ObjectKind::Function(cl)) => Dispatch::Js {
                 chunk: cl.chunk.clone(),
                 bound_this: cl.bound_this.clone(),
-                upvalues: if cl.upvalues.is_empty() {
-                    Vec::new()
-                } else {
-                    cl.upvalues.clone()
-                },
+                upvalues: cl.upvalues.clone(),
             },
             Some(ObjectKind::NativeFunction { id, .. }) => Dispatch::Native(*id),
             Some(ObjectKind::BoundFunction {
@@ -904,13 +937,8 @@ impl Isolate {
                 }
             }
             Dispatch::Native(id) => {
-                let func = std::mem::replace(
-                    &mut self.natives[id as usize],
-                    Box::new(|_, _, _| Ok(JsValue::Undefined)),
-                );
-                let res = func(self, receiver, args);
-                self.natives[id as usize] = func;
-                res
+                let func = self.natives[id as usize].clone();
+                func(self, receiver, args)
             }
             Dispatch::Bound {
                 target,
@@ -929,7 +957,7 @@ impl Isolate {
         chunk: Rc<BytecodeChunk>,
         this_val: JsValue,
         args: &[JsValue],
-        upvalues: Vec<UpvalueCell>,
+        upvalues: Rc<[UpvalueCell]>,
         callee_oid: Option<ObjId>,
     ) -> Result<CallFrame, V8Error> {
         let reg_count = chunk.register_count as usize;
@@ -1055,9 +1083,13 @@ impl Isolate {
         chunk: Rc<BytecodeChunk>,
         this_val: JsValue,
         args: &[JsValue],
-        upvalues: Vec<UpvalueCell>,
+        upvalues: Rc<[UpvalueCell]>,
         callee_oid: Option<ObjId>,
     ) -> Result<JsValue, V8Error> {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if let Some(res) = self.try_exec_jit(&chunk, &this_val, args, &upvalues) {
+            return res;
+        }
         let mut frame = self.make_frame(chunk, this_val, args, upvalues, callee_oid)?;
         let res = self.exec_frame_inner(&mut frame, JsValue::Undefined, None, false);
         self.recycle_frame(frame);
@@ -1065,6 +1097,309 @@ impl Isolate {
             FrameOutcome::Returned(v) => Ok(v),
             FrameOutcome::Suspended(_) => Ok(JsValue::Undefined),
         }
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn jit_enter_depth(&mut self) -> bool {
+        if self.call_depth >= self.config.max_call_depth {
+            self.jit_error = Some(V8Error::StackOverflow(self.config.max_call_depth));
+            return false;
+        }
+        self.call_depth += 1;
+        true
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn jit_leave_depth(&mut self) {
+        self.call_depth = self.call_depth.saturating_sub(1);
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn set_jit_error(&mut self, e: V8Error) {
+        self.jit_error = Some(e);
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn set_jit_deopt_acc(&mut self, v: JsValue) {
+        self.jit_deopt_acc = Some(v);
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn take_jit_deopt_acc(&mut self) -> Option<JsValue> {
+        self.jit_deopt_acc.take()
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn jit_tick_fuel(&mut self, ops: u64) -> Result<(), V8Error> {
+        self.instructions_executed = self.instructions_executed.wrapping_add(ops);
+        if self.instructions_executed >= self.config.max_fuel {
+            return Err(V8Error::FuelExhausted(self.config.max_fuel));
+        }
+        if let Some(ref hook) = self.interrupt_hook {
+            let h = hook.clone();
+            if !h() {
+                return Err(V8Error::Interrupted);
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn exec_chunk_rc_upvals(
+        &mut self,
+        chunk: Rc<BytecodeChunk>,
+        this_val: JsValue,
+        args: &[JsValue],
+        upvalues: Rc<[UpvalueCell]>,
+    ) -> Result<JsValue, V8Error> {
+        self.exec_chunk(chunk, this_val, args, upvalues, None)
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn resume_from_jit(
+        &mut self,
+        chunk: Rc<BytecodeChunk>,
+        upvalues: Rc<[UpvalueCell]>,
+        this_val: JsValue,
+        regs: Vec<JsValue>,
+        acc: JsValue,
+        pc: usize,
+    ) -> Result<JsValue, V8Error> {
+        let mut frame = CallFrame {
+            chunk,
+            regs: RegStore::Flat(regs),
+            this_val,
+            upvalues,
+            try_stack: Vec::new(),
+            pc,
+        };
+        let res = self.exec_frame_inner(&mut frame, acc, None, false);
+        self.recycle_frame(frame);
+        match res? {
+            FrameOutcome::Returned(v) => Ok(v),
+            FrameOutcome::Suspended(_) => Ok(JsValue::Undefined),
+        }
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn try_exec_jit(
+        &mut self,
+        chunk: &Rc<BytecodeChunk>,
+        this_val: &JsValue,
+        args: &[JsValue],
+        upvalues: &Rc<[UpvalueCell]>,
+    ) -> Option<Result<JsValue, V8Error>> {
+        use crate::jit_arm64::{
+            compile_chunk, jsval_to_jval, jval_to_jsval, JitEntryFn, JIT_HELPERS,
+            JIT_WARMUP_THRESHOLD, TAG_DEOPT, TAG_ERROR,
+        };
+        let st = chunk.jit_state.get();
+        let fn_addr = if st == 1 {
+            chunk.jit_fn.get()
+        } else if st == 0 {
+            let c = chunk.call_count.get().wrapping_add(1);
+            chunk.call_count.set(c);
+            if c == JIT_WARMUP_THRESHOLD {
+                compile_chunk(chunk, self.global)?
+            } else {
+                return None;
+            }
+        } else {
+            return None;
+        };
+        // Reject BigInt inputs at JIT boundary (so BigInt(0n) falsiness stays exact in interpreter)
+        let check_bi = self.heap.has_bigint;
+        let is_bigint = |v: &JsValue| {
+            check_bi
+                && matches!(v, JsValue::Object(oid) if matches!(self.heap.get(*oid).map(|o| &o.kind), Some(ObjectKind::BigInt(_))))
+        };
+        if is_bigint(this_val) {
+            return None;
+        }
+        let this_j = jsval_to_jval(this_val)?;
+        let mut jargs = [0u64; 16];
+        let mut jargs_vec: Vec<u64> = Vec::new();
+        let args_ptr = if args.len() <= 16 {
+            for (i, a) in args.iter().enumerate() {
+                if is_bigint(a) {
+                    return None;
+                }
+                jargs[i] = jsval_to_jval(a)?;
+            }
+            jargs.as_ptr()
+        } else {
+            jargs_vec.reserve(args.len());
+            for a in args {
+                if is_bigint(a) {
+                    return None;
+                }
+                jargs_vec.push(jsval_to_jval(a)?);
+            }
+            jargs_vec.as_ptr()
+        };
+        let iso_ptr = self as *mut Isolate;
+        let max_depth = self.config.max_call_depth;
+        let cur_depth = self.call_depth;
+        self.heap.jit_env.iso = iso_ptr as *mut u8;
+        self.heap.jit_env.helpers = (&JIT_HELPERS as *const crate::jit_arm64::JitHelpers) as *const u8;
+        self.heap.jit_env.depth = cur_depth;
+        self.heap.jit_env.max_depth = max_depth;
+        let env_ptr: *mut crate::heap::JitEnv = &mut *self.heap.jit_env;
+        let up_ptr = if upvalues.is_empty() {
+            std::ptr::null()
+        } else {
+            upvalues.as_ptr()
+        };
+        let entry: JitEntryFn = unsafe { std::mem::transmute(fn_addr) };
+        let raw = unsafe {
+            entry(
+                env_ptr,
+                Rc::as_ptr(chunk),
+                up_ptr,
+                this_j,
+                args_ptr,
+                args.len(),
+                &JIT_HELPERS,
+            )
+        };
+        self.call_depth = cur_depth;
+        if raw == TAG_ERROR {
+            return Some(Err(self.jit_error.take().unwrap_or(V8Error::Interrupted)));
+        }
+        if raw == TAG_DEOPT {
+            if let Some(v) = self.jit_deopt_acc.take() {
+                return Some(Ok(v));
+            }
+            return None;
+        }
+        Some(Ok(jval_to_jsval(raw)))
+    }
+
+    #[inline(always)]
+    fn is_truthy(&self, v: &JsValue) -> bool {
+        match v {
+            JsValue::Object(oid) => match self.heap.get(*oid).map(|o| &o.kind) {
+                Some(ObjectKind::BigInt(bi)) => !bi.is_zero(),
+                _ => true,
+            },
+            _ => v.to_bool(),
+        }
+    }
+
+    #[cold]
+    fn get_bigint(&self, v: &JsValue) -> Option<&JsBigInt> {
+        if let JsValue::Object(oid) = v {
+            if let Some(ObjectKind::BigInt(bi)) = self.heap.get(*oid).map(|o| &o.kind) {
+                return Some(bi);
+            }
+        }
+        None
+    }
+
+    #[cold]
+    fn to_bigint_coerced(&self, v: &JsValue) -> JsBigInt {
+        match v {
+            JsValue::Object(oid) => match self.heap.get(*oid).map(|o| &o.kind) {
+                Some(ObjectKind::BigInt(bi)) => bi.clone(),
+                _ => JsBigInt::zero(),
+            },
+            JsValue::Smi(i) => JsBigInt::from_i64(*i as i64),
+            JsValue::Number(n) => JsBigInt::from_f64(*n),
+            JsValue::Bool(b) => JsBigInt::from_i64(if *b { 1 } else { 0 }),
+            JsValue::Str(s) => JsBigInt::parse(s).unwrap_or_else(JsBigInt::zero),
+            _ => JsBigInt::zero(),
+        }
+    }
+
+    #[cold]
+    fn bigint_binop(&mut self, lhs: &JsValue, rhs: &JsValue, op: u8) -> Result<JsValue, V8Error> {
+        let a = self.to_bigint_coerced(lhs);
+        let b = self.to_bigint_coerced(rhs);
+        let res = match op {
+            0 => a.add(&b),
+            1 => a.sub(&b),
+            2 => a.mul(&b),
+            3 => a.div_rem(&b).ok_or_else(|| V8Error::RangeError("Division by zero".into()))?.0,
+            4 => a.div_rem(&b).ok_or_else(|| V8Error::RangeError("Division by zero".into()))?.1,
+            5 => a.pow(&b),
+            6 => a.bitand(&b),
+            7 => a.bitor(&b),
+            8 => a.bitxor(&b),
+            9 => a.shl(&b),
+            10 => a.shr(&b),
+            _ => JsBigInt::zero(),
+        };
+        let oid = self.heap.alloc(ObjectKind::BigInt(res), None)?;
+        Ok(JsValue::Object(oid))
+    }
+
+    #[cold]
+    fn bigint_cmp(&self, lhs: &JsValue, rhs: &JsValue) -> std::cmp::Ordering {
+        let a = self.to_bigint_coerced(lhs);
+        let b = self.to_bigint_coerced(rhs);
+        a.cmp(&b)
+    }
+
+    #[cold]
+    fn bigint_loose_eq(&self, lhs: &JsValue, rhs: &JsValue) -> bool {
+        let (bi, other) = if let Some(a) = self.get_bigint(lhs) {
+            (a, rhs)
+        } else if let Some(b) = self.get_bigint(rhs) {
+            (b, lhs)
+        } else {
+            return false;
+        };
+        match other {
+            JsValue::Undefined | JsValue::Null => false,
+            JsValue::Bool(b) => *bi == JsBigInt::from_i64(if *b { 1 } else { 0 }),
+            JsValue::Smi(i) => *bi == JsBigInt::from_i64(*i as i64),
+            JsValue::Number(n) => {
+                if !n.is_finite() || n.fract() != 0.0 {
+                    false
+                } else {
+                    *bi == JsBigInt::from_f64(*n)
+                }
+            }
+            JsValue::Str(s) => JsBigInt::parse(s).map(|b| b == *bi).unwrap_or(false),
+            JsValue::Object(oid) => match self.heap.get(*oid).map(|o| &o.kind) {
+                Some(ObjectKind::BigInt(b)) => bi == b,
+                _ => false,
+            },
+        }
+    }
+
+    #[cold]
+    fn check_periodic(&mut self, frame: &CallFrame) -> Result<(), V8Error> {
+        if self.instructions_executed >= self.config.max_fuel || self.fuel_remaining == 0 {
+            if self.debug_js >= 1 {
+                eprintln!(
+                    "[fuel] exhausted in {} pc={} hint={}",
+                    frame.chunk.name,
+                    frame.pc,
+                    frame.code_hint(frame.pc)
+                );
+            }
+            return Err(V8Error::FuelExhausted(self.config.max_fuel));
+        }
+        if let Some(ref hook) = self.interrupt_hook {
+            let h = hook.clone();
+            if !h() {
+                return Err(V8Error::Interrupted);
+            }
+        }
+        if self.debug_js >= 2 && (self.instructions_executed & 0x0FFF_FFFF) < 0x2_0000 {
+            eprintln!(
+                "[vm {}M ops] in {} pc={} live_objs={}",
+                self.instructions_executed / 1_000_000,
+                frame.chunk.name,
+                frame.pc,
+                self.heap.live_count
+            );
+        }
+        let step = self.fuel_remaining.min(0x2_0000);
+        self.fuel_remaining = self.fuel_remaining.saturating_sub(step);
+        self.next_check = self.instructions_executed.saturating_add(step.max(1));
+        Ok(())
     }
 
     fn exec_frame_inner(
@@ -1091,35 +1426,11 @@ impl Isolate {
         }
 
         let result: Result<FrameOutcome, V8Error> = loop {
-            if self.fuel_remaining == 0 {
-                if self.debug_js >= 1 {
-                    eprintln!(
-                        "[fuel] exhausted in {} pc={} hint={}",
-                        frame.chunk.name,
-                        frame.pc,
-                        frame.code_hint(frame.pc)
-                    );
-                }
-                break Err(V8Error::FuelExhausted(self.config.max_fuel));
-            }
-            self.fuel_remaining -= 1;
             self.instructions_executed += 1;
-            if (self.instructions_executed & 0x1_FFFF) == 0 {
-                if let Some(ref hook) = self.interrupt_hook {
-                    let h = hook.clone();
-                    if !h() {
-                        break Err(V8Error::Interrupted);
-                    }
+            if self.instructions_executed >= self.next_check {
+                if let Err(e) = self.check_periodic(frame) {
+                    break Err(e);
                 }
-            }
-            if self.debug_js >= 2 && (self.instructions_executed & 0x0FFF_FFFF) == 0 {
-                eprintln!(
-                    "[vm {}M ops] in {} pc={} live_objs={}",
-                    self.instructions_executed / 1_000_000,
-                    frame.chunk.name,
-                    frame.pc,
-                    self.heap.live_count
-                );
             }
 
             if frame.pc >= frame.chunk.code.len() {
@@ -1138,12 +1449,45 @@ impl Isolate {
                     Op::LdaConst(c) => match &frame.chunk.constants[c as usize] {
                         ConstVal::Number(n) => acc = JsValue::from_f64(*n),
                         ConstVal::Str(s) => acc = JsValue::Str(s.clone()),
+                        ConstVal::BigInt(bi) => {
+                            let oid = self.heap.alloc(ObjectKind::BigInt(bi.clone()), None)?;
+                            acc = JsValue::Object(oid);
+                        }
                         ConstVal::Function(_) => acc = JsValue::Undefined,
                     },
+                    Op::LdaBigInt(c) => {
+                        if let ConstVal::BigInt(bi) = &frame.chunk.constants[c as usize] {
+                            let oid = self.heap.alloc(ObjectKind::BigInt(bi.clone()), None)?;
+                            acc = JsValue::Object(oid);
+                        }
+                    }
                     Op::LdaThis => acc = frame.this_val.clone(),
                     Op::Star(r) => frame.regs.set(r, acc.clone()),
                     Op::Ldar(r) => acc = frame.regs.get(r),
-                    Op::LdaGlobal(c) => {
+                    Op::LdaGlobal { name: c, ic_slot } => {
+                        if let Some(cell) = frame.chunk.feedback.get(ic_slot as usize) {
+                            if let Some(g) = self.heap.get(self.global) {
+                                if let IcEntry::Own { map, slot } = cell.get() {
+                                    if g.map_id == map {
+                                        if let Some(v) = g.slots.get(slot) {
+                                            acc = v.clone();
+                                            return Ok(None);
+                                        }
+                                    }
+                                }
+                                if let ConstVal::Str(name) = &frame.chunk.constants[c as usize] {
+                                    if let Some(slot) = self.heap.own_slot(g.map_id, name) {
+                                        cell.set(IcEntry::Own { map: g.map_id, slot });
+                                        if let Some(v) = g.slots.get(slot) {
+                                            acc = v.clone();
+                                            return Ok(None);
+                                        }
+                                    }
+                                    acc = self.get_global(name);
+                                    return Ok(None);
+                                }
+                            }
+                        }
                         if let ConstVal::Str(name) = &frame.chunk.constants[c as usize] {
                             acc = self.get_global(name);
                         }
@@ -1160,13 +1504,15 @@ impl Isolate {
                         *frame.upvalues[u as usize].borrow_mut() = acc.clone();
                     }
 
-                    // Binary operations: acc = reg OP acc (compact zero-clone Flat helpers)
+                    // Binary operations: acc = reg OP acc (compact zero-clone Flat helpers + BigInt)
                     Op::Add(r) => {
                         let lhs = frame.regs.get(r);
                         if matches!(lhs, JsValue::Str(_)) || matches!(acc, JsValue::Str(_)) {
                             let ls = self.to_string(&lhs);
                             let rs = self.to_string(&acc);
                             acc = JsValue::Str(format!("{ls}{rs}"));
+                        } else if self.get_bigint(&lhs).is_some() || self.get_bigint(&acc).is_some() {
+                            acc = self.bigint_binop(&lhs, &acc, 0)?;
                         } else if let (JsValue::Smi(a), JsValue::Smi(b)) = (&lhs, &acc) {
                             acc = match a.checked_add(*b) {
                                 Some(sum) => JsValue::Smi(sum),
@@ -1177,33 +1523,103 @@ impl Isolate {
                         }
                     }
                     Op::Sub(r) => {
+                        if matches!(acc, JsValue::Object(_)) || frame.regs.get_oid(r).is_some() {
+                            let lhs = frame.regs.get(r);
+                            if self.get_bigint(&lhs).is_some() || self.get_bigint(&acc).is_some() {
+                                acc = self.bigint_binop(&lhs, &acc, 1)?;
+                                return Ok(None);
+                            }
+                        }
                         acc = JsValue::from_f64(frame.regs.get_f64(r) - acc.to_f64());
                     }
                     Op::Mul(r) => {
+                        if matches!(acc, JsValue::Object(_)) || frame.regs.get_oid(r).is_some() {
+                            let lhs = frame.regs.get(r);
+                            if self.get_bigint(&lhs).is_some() || self.get_bigint(&acc).is_some() {
+                                acc = self.bigint_binop(&lhs, &acc, 2)?;
+                                return Ok(None);
+                            }
+                        }
                         acc = JsValue::from_f64(frame.regs.get_f64(r) * acc.to_f64());
                     }
                     Op::Div(r) => {
+                        if matches!(acc, JsValue::Object(_)) || frame.regs.get_oid(r).is_some() {
+                            let lhs = frame.regs.get(r);
+                            if self.get_bigint(&lhs).is_some() || self.get_bigint(&acc).is_some() {
+                                acc = self.bigint_binop(&lhs, &acc, 3)?;
+                                return Ok(None);
+                            }
+                        }
                         acc = JsValue::from_f64(frame.regs.get_f64(r) / acc.to_f64());
                     }
                     Op::Mod(r) => {
+                        if matches!(acc, JsValue::Object(_)) || frame.regs.get_oid(r).is_some() {
+                            let lhs = frame.regs.get(r);
+                            if self.get_bigint(&lhs).is_some() || self.get_bigint(&acc).is_some() {
+                                acc = self.bigint_binop(&lhs, &acc, 4)?;
+                                return Ok(None);
+                            }
+                        }
                         acc = JsValue::from_f64(frame.regs.get_f64(r) % acc.to_f64());
                     }
                     Op::Pow(r) => {
+                        if matches!(acc, JsValue::Object(_)) || frame.regs.get_oid(r).is_some() {
+                            let lhs = frame.regs.get(r);
+                            if self.get_bigint(&lhs).is_some() || self.get_bigint(&acc).is_some() {
+                                acc = self.bigint_binop(&lhs, &acc, 5)?;
+                                return Ok(None);
+                            }
+                        }
                         acc = JsValue::from_f64(frame.regs.get_f64(r).powf(acc.to_f64()));
                     }
                     Op::BitAnd(r) => {
+                        if matches!(acc, JsValue::Object(_)) || frame.regs.get_oid(r).is_some() {
+                            let lhs = frame.regs.get(r);
+                            if self.get_bigint(&lhs).is_some() || self.get_bigint(&acc).is_some() {
+                                acc = self.bigint_binop(&lhs, &acc, 6)?;
+                                return Ok(None);
+                            }
+                        }
                         acc = JsValue::Smi(frame.regs.get_i32(r) & acc.to_i32());
                     }
                     Op::BitOr(r) => {
+                        if matches!(acc, JsValue::Object(_)) || frame.regs.get_oid(r).is_some() {
+                            let lhs = frame.regs.get(r);
+                            if self.get_bigint(&lhs).is_some() || self.get_bigint(&acc).is_some() {
+                                acc = self.bigint_binop(&lhs, &acc, 7)?;
+                                return Ok(None);
+                            }
+                        }
                         acc = JsValue::Smi(frame.regs.get_i32(r) | acc.to_i32());
                     }
                     Op::BitXor(r) => {
+                        if matches!(acc, JsValue::Object(_)) || frame.regs.get_oid(r).is_some() {
+                            let lhs = frame.regs.get(r);
+                            if self.get_bigint(&lhs).is_some() || self.get_bigint(&acc).is_some() {
+                                acc = self.bigint_binop(&lhs, &acc, 8)?;
+                                return Ok(None);
+                            }
+                        }
                         acc = JsValue::Smi(frame.regs.get_i32(r) ^ acc.to_i32());
                     }
                     Op::Shl(r) => {
+                        if matches!(acc, JsValue::Object(_)) || frame.regs.get_oid(r).is_some() {
+                            let lhs = frame.regs.get(r);
+                            if self.get_bigint(&lhs).is_some() || self.get_bigint(&acc).is_some() {
+                                acc = self.bigint_binop(&lhs, &acc, 9)?;
+                                return Ok(None);
+                            }
+                        }
                         acc = JsValue::Smi(frame.regs.get_i32(r).wrapping_shl(acc.to_u32() & 0x1f));
                     }
                     Op::Shr(r) => {
+                        if matches!(acc, JsValue::Object(_)) || frame.regs.get_oid(r).is_some() {
+                            let lhs = frame.regs.get(r);
+                            if self.get_bigint(&lhs).is_some() || self.get_bigint(&acc).is_some() {
+                                acc = self.bigint_binop(&lhs, &acc, 10)?;
+                                return Ok(None);
+                            }
+                        }
                         acc = JsValue::Smi(frame.regs.get_i32(r).wrapping_shr(acc.to_u32() & 0x1f));
                     }
                     Op::Ushr(r) => {
@@ -1211,21 +1627,56 @@ impl Isolate {
                     }
                     Op::Eq(r) => {
                         let lhs = frame.regs.get(r);
-                        acc = JsValue::Bool(lhs.loose_eq(&acc));
+                        let eq = if matches!(lhs, JsValue::Object(_)) || matches!(acc, JsValue::Object(_)) {
+                            if self.get_bigint(&lhs).is_some() || self.get_bigint(&acc).is_some() {
+                                self.bigint_loose_eq(&lhs, &acc)
+                            } else {
+                                lhs.loose_eq(&acc)
+                            }
+                        } else {
+                            lhs.loose_eq(&acc)
+                        };
+                        acc = JsValue::Bool(eq);
                     }
                     Op::Neq(r) => {
                         let lhs = frame.regs.get(r);
-                        acc = JsValue::Bool(!lhs.loose_eq(&acc));
+                        let eq = if matches!(lhs, JsValue::Object(_)) || matches!(acc, JsValue::Object(_)) {
+                            if self.get_bigint(&lhs).is_some() || self.get_bigint(&acc).is_some() {
+                                self.bigint_loose_eq(&lhs, &acc)
+                            } else {
+                                lhs.loose_eq(&acc)
+                            }
+                        } else {
+                            lhs.loose_eq(&acc)
+                        };
+                        acc = JsValue::Bool(!eq);
                     }
                     Op::StrictEq(r) => {
                         let lhs = frame.regs.get(r);
-                        acc = JsValue::Bool(lhs.strict_eq(&acc));
+                        let eq = if let (Some(a), Some(b)) = (self.get_bigint(&lhs), self.get_bigint(&acc)) {
+                            a == b
+                        } else {
+                            lhs.strict_eq(&acc)
+                        };
+                        acc = JsValue::Bool(eq);
                     }
                     Op::StrictNeq(r) => {
                         let lhs = frame.regs.get(r);
-                        acc = JsValue::Bool(!lhs.strict_eq(&acc));
+                        let eq = if let (Some(a), Some(b)) = (self.get_bigint(&lhs), self.get_bigint(&acc)) {
+                            a == b
+                        } else {
+                            lhs.strict_eq(&acc)
+                        };
+                        acc = JsValue::Bool(!eq);
                     }
                     Op::Lt(r) => {
+                        if matches!(acc, JsValue::Object(_)) || frame.regs.get_oid(r).is_some() {
+                            let lhs = frame.regs.get(r);
+                            if self.get_bigint(&lhs).is_some() || self.get_bigint(&acc).is_some() {
+                                acc = JsValue::Bool(self.bigint_cmp(&lhs, &acc) == std::cmp::Ordering::Less);
+                                return Ok(None);
+                            }
+                        }
                         acc = JsValue::Bool(if matches!(acc, JsValue::Str(_)) {
                             let lhs = frame.regs.get(r);
                             match (&lhs, &acc) {
@@ -1237,6 +1688,13 @@ impl Isolate {
                         });
                     }
                     Op::Le(r) => {
+                        if matches!(acc, JsValue::Object(_)) || frame.regs.get_oid(r).is_some() {
+                            let lhs = frame.regs.get(r);
+                            if self.get_bigint(&lhs).is_some() || self.get_bigint(&acc).is_some() {
+                                acc = JsValue::Bool(self.bigint_cmp(&lhs, &acc) != std::cmp::Ordering::Greater);
+                                return Ok(None);
+                            }
+                        }
                         acc = JsValue::Bool(if matches!(acc, JsValue::Str(_)) {
                             let lhs = frame.regs.get(r);
                             match (&lhs, &acc) {
@@ -1248,6 +1706,13 @@ impl Isolate {
                         });
                     }
                     Op::Gt(r) => {
+                        if matches!(acc, JsValue::Object(_)) || frame.regs.get_oid(r).is_some() {
+                            let lhs = frame.regs.get(r);
+                            if self.get_bigint(&lhs).is_some() || self.get_bigint(&acc).is_some() {
+                                acc = JsValue::Bool(self.bigint_cmp(&lhs, &acc) == std::cmp::Ordering::Greater);
+                                return Ok(None);
+                            }
+                        }
                         acc = JsValue::Bool(if matches!(acc, JsValue::Str(_)) {
                             let lhs = frame.regs.get(r);
                             match (&lhs, &acc) {
@@ -1259,6 +1724,13 @@ impl Isolate {
                         });
                     }
                     Op::Ge(r) => {
+                        if matches!(acc, JsValue::Object(_)) || frame.regs.get_oid(r).is_some() {
+                            let lhs = frame.regs.get(r);
+                            if self.get_bigint(&lhs).is_some() || self.get_bigint(&acc).is_some() {
+                                acc = JsValue::Bool(self.bigint_cmp(&lhs, &acc) != std::cmp::Ordering::Less);
+                                return Ok(None);
+                            }
+                        }
                         acc = JsValue::Bool(if matches!(acc, JsValue::Str(_)) {
                             let lhs = frame.regs.get(r);
                             match (&lhs, &acc) {
@@ -1304,34 +1776,63 @@ impl Isolate {
                     }
 
                     // Unary
-                    Op::Neg => acc = JsValue::from_f64(-acc.to_f64()),
+                    Op::Neg => {
+                        if let Some(bi) = self.get_bigint(&acc).cloned() {
+                            let oid = self.heap.alloc(ObjectKind::BigInt(bi.neg()), None)?;
+                            acc = JsValue::Object(oid);
+                        } else {
+                            acc = JsValue::from_f64(-acc.to_f64());
+                        }
+                    }
                     Op::Pos => acc = JsValue::from_f64(acc.to_f64()),
-                    Op::LogicalNot => acc = JsValue::Bool(!acc.to_bool()),
-                    Op::BitNot => acc = JsValue::Smi(!acc.to_i32()),
+                    Op::LogicalNot => acc = JsValue::Bool(!self.is_truthy(&acc)),
+                    Op::BitNot => {
+                        if let Some(bi) = self.get_bigint(&acc).cloned() {
+                            let oid = self.heap.alloc(ObjectKind::BigInt(bi.bitnot()), None)?;
+                            acc = JsValue::Object(oid);
+                        } else {
+                            acc = JsValue::Smi(!acc.to_i32());
+                        }
+                    }
                     Op::Typeof => {
                         let t = match &acc {
+                            JsValue::Str(s) if s.starts_with("@@sym") => "symbol",
                             JsValue::Object(oid) => match self.heap.get(*oid).map(|o| &o.kind) {
                                 Some(
                                     ObjectKind::Function(_)
                                     | ObjectKind::NativeFunction { .. }
                                     | ObjectKind::BoundFunction { .. },
                                 ) => "function",
+                                Some(ObjectKind::BigInt(_)) => "bigint",
                                 _ => "object",
                             },
                             _ => acc.typeof_str(),
                         };
                         acc = JsValue::Str(t.to_string());
                     }
+                    Op::MathUnary(mop) => {
+                        let x = acc.to_f64();
+                        let res = match mop {
+                            MathUnaryOp::Abs => x.abs(),
+                            MathUnaryOp::Sqrt => x.sqrt(),
+                            MathUnaryOp::Floor => x.floor(),
+                            MathUnaryOp::Ceil => x.ceil(),
+                            MathUnaryOp::Round => x.round(),
+                            MathUnaryOp::Sin => x.sin(),
+                            MathUnaryOp::Cos => x.cos(),
+                        };
+                        acc = JsValue::from_f64(res);
+                    }
 
                     // Jumps
                     Op::Jump(t) => frame.pc = t as usize,
                     Op::JumpIfFalse(t) => {
-                        if !acc.to_bool() {
+                        if !self.is_truthy(&acc) {
                             frame.pc = t as usize;
                         }
                     }
                     Op::JumpIfTrue(t) => {
-                        if acc.to_bool() {
+                        if self.is_truthy(&acc) {
                             frame.pc = t as usize;
                         }
                     }
@@ -1415,16 +1916,14 @@ impl Isolate {
                                 JsValue::Object(p) => Some(p),
                                 _ => None,
                             };
-                            if let Some(o) = self.heap.get_mut(dst) {
-                                o.prototype = proto;
-                            }
+                            self.heap.set_prototype(dst, proto);
                         }
                     }
                     Op::GetNamedProp { obj, name, ic_slot } => {
-                        // Persistent V8 Monomorphic Inline Cache fast path (zero-clone Flat reg!)
-                        if let Some(oid) = frame.regs.get_oid(obj) {
+                        // Persistent V8 Monomorphic Inline Cache fast path (zero-clone Flat reg / REG_THIS!)
+                        if let Some(oid) = frame.reg_oid(obj) {
                             if let Some(o) = self.heap.get(oid) {
-                                if o.accessors.is_none() && !matches!(o.kind, ObjectKind::Proxy { .. }) {
+                                if !matches!(o.kind, ObjectKind::Proxy { .. }) {
                                     if let Some(cell) = frame.chunk.feedback.get(ic_slot as usize) {
                                         match cell.get() {
                                             IcEntry::Own { map, slot } if o.map_id == map => {
@@ -1433,8 +1932,38 @@ impl Isolate {
                                                     return Ok(None);
                                                 }
                                             }
+                                            IcEntry::Own2 { map1, slot1, map2, slot2 } => {
+                                                let hit_slot = if o.map_id == map1 {
+                                                    Some(slot1)
+                                                } else if o.map_id == map2 {
+                                                    Some(slot2)
+                                                } else {
+                                                    None
+                                                };
+                                                if let Some(s) = hit_slot {
+                                                    if let Some(v) = o.slots.get(s) {
+                                                        acc = v.clone();
+                                                        return Ok(None);
+                                                    }
+                                                }
+                                            }
                                             IcEntry::Proto { recv_map, recv_proto, holder, holder_map, slot }
                                                 if o.map_id == recv_map && o.prototype == recv_proto =>
+                                            {
+                                                if let Some(h) = self.heap.get(holder) {
+                                                    if h.map_id == holder_map {
+                                                        if let Some(v) = h.slots.get(slot) {
+                                                            acc = v.clone();
+                                                            return Ok(None);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            IcEntry::Proto2 {
+                                                recv_map1, recv_proto1, recv_map2, recv_proto2,
+                                                holder, holder_map, slot,
+                                            } if (o.map_id == recv_map1 && o.prototype == recv_proto1)
+                                                || (o.map_id == recv_map2 && o.prototype == recv_proto2) =>
                                             {
                                                 if let Some(h) = self.heap.get(holder) {
                                                     if h.map_id == holder_map {
@@ -1455,15 +1984,36 @@ impl Isolate {
                                             self.heap.find_cacheable_slot(oid, prop_name)
                                         {
                                             if holder == oid {
-                                                cell.set(IcEntry::Own { map: holder_map, slot });
+                                                let next = match cell.get() {
+                                                    IcEntry::Own { map: m1, slot: s1 } if m1 != holder_map => {
+                                                        IcEntry::Own2 { map1: m1, slot1: s1, map2: holder_map, slot2: slot }
+                                                    }
+                                                    _ => IcEntry::Own { map: holder_map, slot },
+                                                };
+                                                cell.set(next);
                                             } else {
-                                                cell.set(IcEntry::Proto {
-                                                    recv_map: o.map_id,
-                                                    recv_proto: o.prototype,
-                                                    holder,
-                                                    holder_map,
-                                                    slot,
-                                                });
+                                                let next = match cell.get() {
+                                                    IcEntry::Proto {
+                                                        recv_map: rm1, recv_proto: rp1,
+                                                        holder: h1, holder_map: hm1, slot: s1,
+                                                    } if h1 == holder && hm1 == holder_map && s1 == slot
+                                                        && (rm1 != o.map_id || rp1 != o.prototype) =>
+                                                    {
+                                                        IcEntry::Proto2 {
+                                                            recv_map1: rm1, recv_proto1: rp1,
+                                                            recv_map2: o.map_id, recv_proto2: o.prototype,
+                                                            holder, holder_map, slot,
+                                                        }
+                                                    }
+                                                    _ => IcEntry::Proto {
+                                                        recv_map: o.map_id,
+                                                        recv_proto: o.prototype,
+                                                        holder,
+                                                        holder_map,
+                                                        slot,
+                                                    },
+                                                };
+                                                cell.set(next);
                                             }
                                             if let Some(v) = self.heap.get(holder).and_then(|h| h.slots.get(slot)) {
                                                 acc = v.clone();
@@ -1482,7 +2032,7 @@ impl Isolate {
                             acc = self.get_property_value(JsValue::Object(oid), prop_name);
                             return Ok(None);
                         }
-                        let obj_val = frame.regs.get(obj);
+                        let obj_val = frame.reg_val(obj);
                         let prop_name: &str = match &frame.chunk.constants[name as usize] {
                             ConstVal::Str(s) => s.as_str(),
                             _ => "",
@@ -1490,19 +2040,12 @@ impl Isolate {
                         acc = self.get_property_value(obj_val, prop_name);
                     }
                     Op::SetNamedProp { obj, name, ic_slot } => {
-                        if let Some(oid) = frame.regs.get_oid(obj) {
+                        if let Some(oid) = frame.reg_oid(obj) {
                             // Persistent Monomorphic IC fast write path (O(1) direct slot overwrite!)
                             if let Some(cell) = frame.chunk.feedback.get(ic_slot as usize) {
                                 if let IcEntry::Own { map, slot } = cell.get() {
-                                    if let Some(o) = self.heap.get_mut(oid) {
-                                        if o.map_id == map
-                                            && matches!(o.kind, ObjectKind::Ordinary)
-                                            && o.accessors.is_none()
-                                            && slot < o.slots.len()
-                                        {
-                                            o.slots[slot] = acc.clone();
-                                            return Ok(None);
-                                        }
+                                    if self.heap.write_slot_fast(oid, map, slot, acc.clone()) {
+                                        return Ok(None);
                                     }
                                 }
                             }
@@ -1515,7 +2058,6 @@ impl Isolate {
                                 .get(oid)
                                 .map(|o| {
                                     matches!(o.kind, ObjectKind::Ordinary)
-                                        && o.accessors.is_none()
                                         && self.heap.find_accessor(oid, prop_name).is_none()
                                 })
                                 .unwrap_or(false);
@@ -1564,7 +2106,7 @@ impl Isolate {
                                 _ => None,
                             },
                         };
-                        if let (Some(oid), Some(idx)) = (frame.regs.get_oid(obj), fast_idx) {
+                        if let (Some(oid), Some(idx)) = (frame.reg_oid(obj), fast_idx) {
                             match self.heap.get(oid).map(|o| &o.kind) {
                                 Some(ObjectKind::Array(elems)) => {
                                     acc = elems.get(idx).cloned().unwrap_or(JsValue::Undefined);
@@ -1594,14 +2136,14 @@ impl Isolate {
                                 _ => {}
                             }
                         }
-                        let obj_val = frame.regs.get(obj);
-                        let key_val = frame.regs.get(key);
+                        let obj_val = frame.reg_val(obj);
+                        let key_val = frame.reg_val(key);
                         let k = self.to_string(&key_val);
                         acc = self.get_property_value(obj_val, &k);
                     }
                     Op::SetKeyedProp { obj, key } => {
-                        let obj_val = frame.regs.get(obj);
-                        let key_val = frame.regs.get(key);
+                        let obj_val = frame.reg_val(obj);
+                        let key_val = frame.reg_val(key);
                         let fast_idx = match key_val {
                             JsValue::Smi(i) if i >= 0 => Some(i as usize),
                             JsValue::Number(n) if n >= 0.0 && n.fract() == 0.0 && n < 1e9 => {
@@ -1705,7 +2247,7 @@ impl Isolate {
                         let cl = JsClosure {
                             name: fn_chunk.name.clone(),
                             chunk: fn_chunk,
-                            upvalues: captured,
+                            upvalues: Rc::from(captured),
                             bound_this,
                         };
                         let id = self.heap.alloc(ObjectKind::Function(cl), None)?;
@@ -1751,7 +2293,7 @@ impl Isolate {
                                 captured.push(frame.upvalues[uv.index as usize].clone());
                             }
                         }
-                        acc = self.exec_chunk(fn_chunk, JsValue::Undefined, call_args, captured, None)?;
+                        acc = self.exec_chunk(fn_chunk, JsValue::Undefined, call_args, Rc::from(captured), None)?;
                     }
                     Op::Call {
                         callee,
@@ -1760,23 +2302,44 @@ impl Isolate {
                         arg_count,
                         method_name,
                     } => {
-                        // Ultra-fast direct JS method call path (skips Dispatch enum, Vec allocs, & stack_args copy!)
+                        // Ultra-fast direct JS method call path (with ARM64 JIT tier-up + Rc upvalues!)
                         if let Some(cid) = frame.regs.get_oid(callee) {
-                            let fast_chunk = match self.heap.get(cid).map(|o| &o.kind) {
+                            let fast_target = match self.heap.get(cid).map(|o| &o.kind) {
                                 Some(ObjectKind::Function(cl))
                                     if !cl.chunk.is_async
                                         && cl.bound_this.is_none()
-                                        && cl.upvalues.is_empty()
                                         && !cl.chunk.has_closures
                                         && !cl.chunk.has_rest_param
                                         && cl.chunk.self_reg.is_none()
                                         && cl.chunk.arguments_reg.is_none() =>
                                 {
-                                    Some(cl.chunk.clone())
+                                    Some((cl.chunk.clone(), cl.upvalues.clone()))
                                 }
                                 _ => None,
                             };
-                            if let Some(chunk) = fast_chunk {
+                            if let Some((chunk, upvalues)) = fast_target {
+                                let recv_val = frame.reg_val(receiver);
+                                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                                {
+                                    let mut stack_a: [JsValue; 10] = [
+                                        JsValue::Undefined, JsValue::Undefined, JsValue::Undefined,
+                                        JsValue::Undefined, JsValue::Undefined, JsValue::Undefined,
+                                        JsValue::Undefined, JsValue::Undefined, JsValue::Undefined,
+                                        JsValue::Undefined,
+                                    ];
+                                    let n = arg_count as usize;
+                                    if n <= 10 && chunk.jit_state.get() != 2 {
+                                        for i in 0..n {
+                                            stack_a[i] = frame.regs.get(first_arg + i as u16);
+                                        }
+                                        if let Some(jit_res) =
+                                            self.try_exec_jit(&chunk, &recv_val, &stack_a[..n], &upvalues)
+                                        {
+                                            acc = jit_res?;
+                                            return Ok(None);
+                                        }
+                                    }
+                                }
                                 let reg_count = chunk.register_count as usize;
                                 let mut v = self.reg_pool.pop().unwrap_or_default();
                                 v.clear();
@@ -1796,12 +2359,11 @@ impl Isolate {
                                         }
                                     }
                                 }
-                                let recv_val = frame.regs.get(receiver);
                                 let mut sub_frame = CallFrame {
                                     chunk,
                                     regs: RegStore::Flat(v),
                                     this_val: recv_val,
-                                    upvalues: Vec::new(),
+                                    upvalues,
                                     try_stack: Vec::new(),
                                     pc: 0,
                                 };
@@ -1820,7 +2382,7 @@ impl Isolate {
                             }
                         }
                         let callee_val = frame.regs.get(callee);
-                        let recv_val = frame.regs.get(receiver);
+                        let recv_val = frame.reg_val(receiver);
                         let mut stack_args: [JsValue; 8] = [
                             JsValue::Undefined,
                             JsValue::Undefined,
@@ -1886,7 +2448,7 @@ impl Isolate {
                         method_name,
                     } => {
                         let callee_val = frame.regs.get(callee);
-                        let recv_val = frame.regs.get(receiver);
+                        let recv_val = frame.reg_val(receiver);
                         let call_args = match frame.regs.get(args_arr) {
                             JsValue::Object(aid) => match self.heap.get(aid).map(|o| &o.kind) {
                                 Some(ObjectKind::Array(v)) => v.clone(),
@@ -2019,7 +2581,37 @@ impl Isolate {
                     Op::PopTry => {
                         frame.try_stack.pop();
                     }
-                    Op::Throw => return Err(V8Error::Thrown(self.to_string(&acc))),
+                    Op::Throw => {
+                        let msg = if let JsValue::Object(oid) = acc {
+                            let name = self
+                                .heap
+                                .get_property(oid, "name")
+                                .map(|v| self.to_string(&v))
+                                .filter(|s| !s.is_empty() && s != "undefined");
+                            let message = self
+                                .heap
+                                .get_property(oid, "message")
+                                .or_else(|| self.heap.get_property(oid, "shortMessage"))
+                                .map(|v| self.to_string(&v))
+                                .filter(|s| !s.is_empty() && s != "undefined");
+                            match (name, message) {
+                                (Some(n), Some(m)) => format!("{n}: {m}"),
+                                (None, Some(m)) => m,
+                                (Some(n), None) => n,
+                                (None, None) => format!(
+                                    "{} (in {} pc={} hint={})",
+                                    self.to_string(&acc),
+                                    frame.chunk.name,
+                                    frame.pc,
+                                    frame.code_hint(frame.pc)
+                                ),
+                            }
+                        } else {
+                            self.to_string(&acc)
+                        };
+                        self.last_thrown = Some(acc.clone());
+                        return Err(V8Error::Thrown(msg));
+                    }
                     Op::Await => {
                         if let JsValue::Object(pid) = acc {
                             match self.heap.get(pid).map(|o| &o.kind).cloned() {
@@ -2061,7 +2653,15 @@ impl Isolate {
                                 frame.chunk.name, frame.pc
                             );
                         }
-                        frame.regs.set(catch_reg, JsValue::Str(err.to_string()));
+                        let caught_val = if matches!(err, V8Error::Thrown(_)) {
+                            self.last_thrown
+                                .take()
+                                .unwrap_or_else(|| JsValue::Str(err.to_string()))
+                        } else {
+                            self.last_thrown = None;
+                            JsValue::Str(err.to_string())
+                        };
+                        frame.regs.set(catch_reg, caught_val);
                         frame.pc = catch_pc as usize;
                     } else {
                         break Err(err);

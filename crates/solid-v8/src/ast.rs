@@ -180,6 +180,7 @@ pub enum Expr {
     Null,
     Bool(bool),
     Number(f64),
+    BigInt(String),
     String(String),
     Regex(String, String),
     This,
